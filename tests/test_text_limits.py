@@ -1,0 +1,99 @@
+from __future__ import annotations
+
+from app.post import format_card, format_post
+
+
+def make_item(**over):
+    item = {
+        "id": 7,
+        "source_id": "techcrunch",
+        "source_name": "TechCrunch",
+        "title": "OpenAI launches new model",
+        "title_fa": "اوپن‌ای‌آی مدل تازه‌ای معرفی کرد",
+        "body_fa": "اوپن‌ای‌آی از یک مدل جدید رونمایی کرد که سریع‌تر از نسخهٔ قبل است.",
+        "summary": "OpenAI launched a new model.",
+        "score": 8.5,
+        "urgent": False,
+        "stale": False,
+        "unverified": False,
+        "ai_image": False,
+        "image_bytes": b"fake-image-bytes",
+        "version": 1,
+    }
+    item.update(over)
+    return item
+
+
+SOURCES = [
+    {"source_id": "theverge", "source_name": "The Verge", "url": "https://theverge.com/x", "title": "t"},
+]
+
+
+def test_short_post_with_photo_fits_caption_limit():
+    item = make_item()
+    d = format_post(item, SOURCES)
+    assert d.mode == "photo"
+    assert d.has_photo is True
+    assert d.length == len(d.plain) <= 1024
+    assert "<b>" in d.html and "</b>" in d.html
+    assert "TechCrunch" in d.plain and "The Verge" in d.plain
+    assert "📌 منبع:" in d.plain
+
+
+def test_text_longer_than_1024_is_sent_without_photo():
+    item = make_item(body_fa="این یک جملهٔ خبری است. " * 60)  # ~1380 chars
+    d = format_post(item, SOURCES)
+    assert d.has_photo is True
+    assert d.mode == "text"
+    assert 1024 < d.length <= 4096
+
+
+def test_exactly_1024_still_uses_photo_and_1025_does_not():
+    base = format_post(make_item(body_fa=""), SOURCES)
+    # Build a body that makes the total plain text exactly 1024 characters.
+    # A non-empty body adds a blank-line separator ("\n\n") between title and body.
+    filler_needed = 1024 - base.length - 2
+    item = make_item(body_fa="ا" * filler_needed)
+    d = format_post(item, SOURCES)
+    assert d.length == 1024
+    assert d.mode == "photo"
+
+    item2 = make_item(body_fa="ا" * (filler_needed + 1))
+    d2 = format_post(item2, SOURCES)
+    assert d2.length == 1025
+    assert d2.mode == "text"
+
+
+def test_very_long_text_is_truncated_to_4096_and_keeps_source_footer():
+    item = make_item(body_fa="این یک متن بسیار طولانی برای آزمایش محدودیت تلگرام است. " * 150)
+    d = format_post(item, SOURCES)
+    assert d.mode == "text"
+    assert d.length <= 4096
+    assert d.plain.endswith("📌 منبع: TechCrunch، The Verge")
+    assert d.plain.rstrip().endswith("…") or "📌 منبع" in d.plain
+    # HTML must be valid-ish and escaped.
+    assert "<b>" in d.html and d.html.count("<b>") == 1
+
+
+def test_without_image_short_text_is_sent_as_text():
+    d = format_post(make_item(image_bytes=None), SOURCES)
+    assert d.mode == "text"
+    assert d.has_photo is False
+
+
+def test_ai_image_and_unverified_labels_and_html_escaping():
+    item = make_item(ai_image=True, unverified=True, title_fa="عنوان <خطرناک> & تست", body_fa="متن با <b> تگ")
+    d = format_post(item, [])
+    assert "🤖 تصویر ساخته‌شده با هوش مصنوعی" in d.plain
+    assert "تأییدنشده" in d.plain
+    assert "&lt;خطرناک&gt;" in d.html
+    assert "&amp;" in d.html
+    assert "<b> تگ" not in d.html
+
+
+def test_review_card_never_exceeds_4096_even_with_header_and_long_body():
+    item = make_item(body_fa="متن طولانی " * 1200, score=9.0, urgent=True)
+    card = format_card(item, SOURCES, text_limit=4096, extra_header="✅ منتشر شد\n" * 5)
+    assert len(card) <= 4096
+    assert "خبر #7" in card
+    assert "فوری" in card
