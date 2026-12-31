@@ -23,6 +23,8 @@ if command -v sv >/dev/null 2>&1; then
 fi
 sleep 1
 if ! sv status telegram-ai-news-bot 2>/dev/null | grep -q '^run:'; then
+  # runsvdir is not supervising the service (yet): start the restart-loop runner directly.
+  # flock in run.sh prevents a duplicate instance if the service starts later.
   nohup "$PROJECT_DIR/scripts/run.sh" >> "$PROJECT_DIR/logs/supervisor.log" 2>&1 &
 fi
 exit 0
