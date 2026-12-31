@@ -1,6 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/sh
 # Termux:Boot script — installed to ~/.termux/boot/telegram-ai-news-bot.sh
-# __PROJECT_DIR__ is replaced by scripts/install-termux.sh
+# The project path and PREFIX placeholders below are filled in by scripts/install-termux.sh
 PROJECT_DIR="__PROJECT_DIR__"
 PREFIX="${PREFIX:-__PREFIX__}"
 export PREFIX
