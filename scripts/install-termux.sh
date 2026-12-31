@@ -67,19 +67,32 @@ chmod +x "$SERVICE_DIR/run" "$SERVICE_DIR/log/run"
 mkdir -p "$PROJECT_DIR/logs/service"
 rm -f "$SERVICE_DIR/down" 2>/dev/null || true
 if [ -f "$PREFIX/etc/profile.d/start-services.sh" ]; then
-  # Sets SVDIR and starts the termux-services daemon (runsvdir) if needed.
+  # Sets SVDIR/SVDIR and starts the termux-services daemon (runsvdir) if needed.
   # shellcheck disable=SC1090
   . "$PREFIX/etc/profile.d/start-services.sh" >/dev/null 2>&1 || true
-  sleep 2
 fi
 if [ -z "${SVDIR:-}" ]; then
   export SVDIR="$PREFIX/var/service"
 fi
+# Give runsvdir a moment to pick up the new service directory.
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  if sv status telegram-ai-news-bot >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
 if command -v sv-enable >/dev/null 2>&1; then
   sv-enable telegram-ai-news-bot >/dev/null 2>&1 || true
 fi
 if command -v sv >/dev/null 2>&1; then
-  sv up telegram-ai-news-bot >/dev/null 2>&1 || echo "    (runsvdir is not running yet; the service will start after Termux restarts or on next boot)"
+  sv up telegram-ai-news-bot >/dev/null 2>&1 || true
+fi
+sleep 1
+if command -v sv >/dev/null 2>&1 && sv status telegram-ai-news-bot 2>/dev/null | grep -q '^run:'; then
+  echo "    service is running under termux-services (check: sv status telegram-ai-news-bot)"
+else
+  echo "    runsvdir is not supervising the service yet; starting scripts/run.sh in the background for now."
+  nohup "$PROJECT_DIR/scripts/run.sh" >> "$PROJECT_DIR/logs/supervisor.log" 2>&1 &
 fi
 
 BOOT_DIR="$HOME/.termux/boot"
