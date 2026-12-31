@@ -1,0 +1,203 @@
+"""Entry point: wires everything together and runs the bot forever (Termux-friendly)."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import httpx
+from aiogram import Bot, Dispatcher
+from aiogram.client.default import DefaultBotProperties
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
+
+from .bot import BotContext, build_router
+from .config import Settings, load_settings
+from .db import Database
+from .health import send_daily_health
+from .llm import LLMClient
+from .logging_setup import setup_logging
+from .pipeline import Collector, Processor
+from .publisher import Publisher, PublishResult
+from .repository import Repository, Status
+from .review import card_text, edit_card_safe, retry_keyboard, send_review_card
+from .timeutil import now_ts
+
+log = logging.getLogger(__name__)
+
+
+async def _finish_pending_approved(
+    bot: Bot, repo: Repository, settings: Settings, publisher: Publisher
+) -> None:
+    """Complete approvals that were saved in DB but not published before a crash."""
+    for item in repo.get_items_by_status(Status.APPROVED.value, limit=20):
+        item_id = int(item["id"])
+        version = int(item["version"])
+        try:
+            result = await publisher.publish_approved(item_id, version)
+        except Exception as exc:  # noqa: BLE001
+            log.error("startup publish error item=%s: %s", item_id, type(exc).__name__)
+            continue
+        fresh = repo.get_item(item_id)
+        if not fresh:
+            continue
+        if result.status == "published":
+            header = f"✅ منتشر شد در کانال (شناسهٔ پیام: {result.message_id})"
+            kb = None
+        elif result.status == "failed":
+            header = f"❌ انتشار ناموفق بود\n{result.error}\n{result.detail}"
+            plog = repo.get_publish_log(item_id)
+            kb = retry_keyboard(item_id, version) if plog and plog.get("state") == "failed_confirmed" else None
+        elif result.status == "unconfirmed":
+            header = f"⚠️ وضعیت انتشار نامشخص است\n{result.error}\n{result.detail}"
+            kb = None
+        else:
+            header = f"⚠️ انتشار انجام نشد ({result.detail})"
+            kb = None
+        if fresh.get("review_message_id") and fresh.get("review_chat_id"):
+            await edit_card_safe(
+                bot, int(fresh["review_chat_id"]), int(fresh["review_message_id"]),
+                card_text(fresh, repo.item_sources(item_id), settings, header=header), kb,
+            )
+        if settings.admin_user_id:
+            try:
+                await bot.send_message(
+                    settings.admin_user_id,
+                    f"ℹ️ وضعیت انتشار خبر #{item_id} پس از راه‌اندازی مجدد: {header}",
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+
+async def run_bot(settings: Settings | None = None) -> None:
+    settings = settings or load_settings()
+    settings.validate()
+    setup_logging(settings)
+    log.info("starting %s | timezone=%s | interval=%smin | daily_cap=%s",
+             "telegram-ai-news-bot", settings.timezone, settings.interval_minutes, settings.daily_cap)
+
+    db = Database(settings.db_path)
+    repo = Repository(db)
+    installed_at = repo.ensure_installed_at()
+    repo.sync_sources(settings.sources)
+    interrupted = repo.recover_interrupted_publishes()
+    if interrupted:
+        log.warning("recovered %d interrupted publish(es) as failed/unknown (not auto-resent)", interrupted)
+    log.info("installed_at=%s (news older than this are ignored)", installed_at)
+
+    llm = LLMClient.from_settings(settings)
+    http = httpx.AsyncClient(
+        timeout=httpx.Timeout(settings.request_timeout_seconds),
+        headers={"User-Agent": settings.user_agent},
+        follow_redirects=True,
+    )
+    bot = Bot(token=settings.bot_token, default=DefaultBotProperties(parse_mode=None))
+    publisher = Publisher(repo, settings, bot=bot)
+    collector = Collector(repo, settings, http)
+
+    async def notify_review(item_id: int) -> bool:
+        return (await send_review_card(bot, repo, settings, item_id)) is not None
+
+    processor = Processor(repo, settings, llm, http, notify_review=notify_review)
+
+    # ---------------- scheduled jobs ----------------
+    tz = ZoneInfo(settings.timezone)
+    scheduler = AsyncIOScheduler(timezone=tz)
+
+    async def job_collect() -> None:
+        if repo.is_paused():
+            log.info("collector skipped: paused")
+            return
+        try:
+            await collector.collect()
+        except Exception:  # noqa: BLE001
+            log.exception("collector job crashed (will retry next cycle)")
+
+    async def job_process() -> None:
+        if repo.is_paused():
+            log.info("processor skipped: paused")
+            return
+        try:
+            await processor.process_cycle()
+        except Exception:  # noqa: BLE001
+            log.exception("processor job crashed (will retry next cycle)")
+
+    async def job_health() -> None:
+        try:
+            await send_daily_health(bot, settings, repo)
+        except Exception:  # noqa: BLE001
+            log.exception("health job crashed")
+
+    base_now = datetime.now(tz=tz)
+    scheduler.add_job(
+        job_collect, IntervalTrigger(minutes=settings.interval_minutes, timezone=tz),
+        id="collect", max_instances=1, coalesce=True, misfire_grace_time=120,
+        next_run_time=base_now + timedelta(seconds=5),
+    )
+    scheduler.add_job(
+        job_process, IntervalTrigger(minutes=settings.process_interval_minutes, timezone=tz),
+        id="process", max_instances=1, coalesce=True, misfire_grace_time=120,
+        next_run_time=base_now + timedelta(seconds=25),
+    )
+    hh, mm = (int(x) for x in settings.daily_report_time.split(":"))
+    scheduler.add_job(
+        job_health, CronTrigger(hour=hh, minute=mm, timezone=tz),
+        id="daily_health", max_instances=1, coalesce=True, misfire_grace_time=3600,
+    )
+
+    # ---------------- dispatcher ----------------
+    dp = Dispatcher()
+    ctx = BotContext(settings=settings, repo=repo, llm=llm, publisher=publisher)
+    dp.include_router(build_router(ctx, bot))
+
+    # ---------------- startup sequence ----------------
+    try:
+        me = await bot.get_me()
+        log.info("bot connected as @%s (id=%s)", me.username, me.id)
+    except Exception:  # noqa: BLE001
+        log.exception("bot getMe failed at startup; check TELEGRAM_BOT_TOKEN")
+
+    await _finish_pending_approved(bot, repo, settings, publisher)
+
+    scheduler.start()
+    log.info("scheduler started: collect every %d min, process every %d min, daily health at %s (%s)",
+             settings.interval_minutes, settings.process_interval_minutes, settings.daily_report_time, settings.timezone)
+
+    if settings.admin_user_id:
+        try:
+            await bot.send_message(
+                settings.admin_user_id,
+                "✅ ربات فعال شد و در حال کار است.\nبرای دیدن راهنما /start و برای وضعیت /status را بزنید.",
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not send startup message to admin: %s", type(exc).__name__)
+
+    try:
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+    finally:
+        log.info("shutting down…")
+        try:
+            scheduler.shutdown(wait=False)
+        except Exception:  # noqa: BLE001
+            pass
+        await http.aclose()
+        try:
+            await bot.session.close()
+        except Exception:  # noqa: BLE001
+            pass
+        db.close()
+        log.info("shutdown complete")
+
+
+def main() -> None:
+    try:
+        asyncio.run(run_bot())
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
