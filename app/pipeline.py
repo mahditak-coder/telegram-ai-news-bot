@@ -1,0 +1,397 @@
+"""Collection and processing pipeline."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from dataclasses import asdict, dataclass
+from typing import Any, Awaitable, Callable, Mapping, Sequence
+
+import httpx
+
+from .config import Settings, SourceConfig
+from .dedup import find_duplicate, normalize_title, normalize_url
+from .images import prepare_image
+from .llm import AllModelsFailed, LLMClient
+from .repository import ItemDraft, Repository, Status, seen_keys
+from .rewrite import rewrite_news
+from .scoring import score_batch
+from .sources import FeedError, FeedItem, fetch_feed
+from .timeutil import now_ts, start_of_day_ts
+
+log = logging.getLogger(__name__)
+
+ReviewNotifier = Callable[[int], Awaitable[bool]]
+
+
+@dataclass
+class CollectReport:
+    sources_ok: int = 0
+    sources_failed: int = 0
+    entries: int = 0
+    new_items: int = 0
+    duplicates_merged: int = 0
+    skipped_seen: int = 0
+    skipped_old: int = 0
+    skipped_undated: int = 0
+    skipped_low_trust: int = 0
+
+
+@dataclass
+class ProcessReport:
+    scored: int = 0
+    rejected_low_score: int = 0
+    rewritten: int = 0
+    review_cards_resent: int = 0
+    llm_errors: int = 0
+
+
+class Collector:
+    def __init__(self, repo: Repository, settings: Settings, client: httpx.AsyncClient) -> None:
+        self.repo = repo
+        self.settings = settings
+        self.client = client
+
+    async def collect(self) -> CollectReport:
+        report = CollectReport()
+        now = now_ts()
+        installed_at = self.repo.ensure_installed_at(now)
+        self.repo.cleanup_seen(now)
+        self.repo.sync_sources(self.settings.sources, now)
+        sources = [s for s in self.settings.sources if s.enabled and s.url]
+        if not sources:
+            log.warning("collection: no enabled sources")
+            return report
+
+        sem = asyncio.Semaphore(6)
+
+        async def one(src: SourceConfig) -> tuple[SourceConfig, list[FeedItem], int | None, str | None]:
+            async with sem:
+                try:
+                    items, entry_count = await fetch_feed(
+                        self.client,
+                        src,
+                        timeout=self.settings.request_timeout_seconds,
+                        max_summary_chars=self.settings.max_summary_chars,
+                    )
+                    return src, items, entry_count, None
+                except FeedError as exc:
+                    return src, [], None, str(exc)
+                except Exception as exc:  # noqa: BLE001
+                    return src, [], None, f"{type(exc).__name__}: {str(exc)[:160]}"
+
+        results = await asyncio.gather(*(one(s) for s in sources))
+        fetched: list[tuple[SourceConfig, FeedItem]] = []
+        for src, items, entry_count, error in results:
+            if error is not None:
+                report.sources_failed += 1
+                self.repo.record_source_failure(src.id, error, now)
+                log.warning("source failed id=%s url=%s error=%s", src.id, src.url, error)
+                continue
+            report.sources_ok += 1
+            report.entries += int(entry_count or 0)
+            self.repo.record_source_success(src.id, int(entry_count or 0), now)
+            for it in items:
+                fetched.append((src, it))
+
+        # Existing items used for URL/title/similarity/event-cluster dedup.
+        existing: list[dict[str, Any]] = self.repo.recent_items(
+            now - int(self.settings.compare_window_hours * 3600)
+        )
+        min_published = now - int(self.settings.max_age_hours * 3600)
+        min_published = max(min_published, installed_at)
+
+        # Oldest first so the earliest report of an event becomes the primary item.
+        fetched.sort(key=lambda pair: (pair[1].published_at or 0, pair[0].id))
+
+        for src, item in fetched:
+            if item.published_at is None:
+                report.skipped_undated += 1
+                continue
+            published_at = int(item.published_at)
+            if published_at > now + 3600:
+                published_at = now  # guard against clock skew in feeds
+            if published_at < installed_at or published_at < min_published:
+                report.skipped_old += 1
+                continue
+
+            canonical_url = item.canonical_url or normalize_url(item.url)
+            title_norm = item.title_norm or normalize_title(item.title)
+            keys = seen_keys(canonical_url, title_norm)
+
+            match, kind = find_duplicate(
+                canonical_url, title_norm, existing, self.settings.title_similarity_threshold
+            )
+            if match is not None:
+                status = str(match.get("status") or "")
+                if status == Status.REJECTED.value:
+                    report.skipped_seen += 1
+                    continue
+                if kind == "url" or (match.get("canonical_url") == canonical_url):
+                    report.skipped_seen += 1
+                    continue
+                if src.id == match.get("source_id"):
+                    # Same outlet, different URL, near-identical title: treat as its own duplicate.
+                    report.skipped_seen += 1
+                    self.repo.record_seen(keys, item_id=int(match["id"]), reason="duplicate_same_source",
+                                          expires_at=None, now=now)
+                    continue
+                # Same event from another source: merge as a secondary source.
+                added = self.repo.add_item_source(
+                    int(match["id"]),
+                    source_id=src.id,
+                    source_name=src.name,
+                    url=item.url,
+                    title=item.title,
+                    weight=src.weight,
+                    now=now,
+                )
+                self.repo.refresh_unverified(int(match["id"]), self.settings.unverified_below)
+                self.repo.record_seen(keys, item_id=int(match["id"]), reason="duplicate_merged", expires_at=None, now=now)
+                if added:
+                    report.duplicates_merged += 1
+                else:
+                    report.skipped_seen += 1
+                log.info(
+                    "dedup merged id=%s by=%s source=%s kind=%s",
+                    match["id"], src.id, kind, report.duplicates_merged,
+                )
+                continue
+
+            if self.repo.is_seen(keys, now):
+                report.skipped_seen += 1
+                continue
+
+            unverified = src.weight < self.settings.unverified_below
+            if unverified and self.settings.drop_low_trust:
+                report.skipped_low_trust += 1
+                self.repo.record_seen(keys, item_id=None, reason="low_trust", expires_at=None, now=now)
+                continue
+
+            draft = ItemDraft(
+                source_id=src.id,
+                source_name=src.name,
+                source_weight=src.weight,
+                url=item.url,
+                canonical_url=canonical_url,
+                title=item.title,
+                title_norm=title_norm,
+                summary=item.summary,
+                language=item.language,
+                category=src.category,
+                image_url=item.image_url,
+                published_at=published_at,
+                fetched_at=now,
+                unverified=unverified,
+            )
+            new_id = self.repo.insert_item(draft, now=now)
+            if new_id is None:
+                report.skipped_seen += 1
+                continue
+            report.new_items += 1
+            self.repo.record_seen(keys, item_id=new_id, reason="collected", expires_at=None, now=now)
+            existing.append(
+                {
+                    "id": new_id,
+                    "canonical_url": canonical_url,
+                    "title_norm": title_norm,
+                    "title": item.title,
+                    "status": Status.FRESH.value,
+                    "fetched_at": now,
+                    "published_at": published_at,
+                    "source_id": src.id,
+                    "source_name": src.name,
+                    "source_weight": src.weight,
+                    "unverified": int(unverified),
+                }
+            )
+
+        stale_marked = self.repo.mark_stale_items(now, self.settings.stale_after_hours)
+        self.repo.set_setting("last_collection_at", str(now))
+        self.repo.set_setting("last_collection_stats", json.dumps(asdict(report), ensure_ascii=False))
+        self.repo.log_event(
+            "collect",
+            f"ok={report.sources_ok} fail={report.sources_failed} new={report.new_items} "
+            f"merged={report.duplicates_merged} stale={stale_marked}",
+            now,
+        )
+        log.info(
+            "collection done sources_ok=%d sources_failed=%d entries=%d new=%d merged=%d seen=%d old=%d stale=%d",
+            report.sources_ok, report.sources_failed, report.entries, report.new_items,
+            report.duplicates_merged, report.skipped_seen, report.skipped_old, stale_marked,
+        )
+        return report
+
+
+class Processor:
+    def __init__(
+        self,
+        repo: Repository,
+        settings: Settings,
+        llm: LLMClient,
+        client: httpx.AsyncClient,
+        notify_review: ReviewNotifier | None = None,
+    ) -> None:
+        self.repo = repo
+        self.settings = settings
+        self.llm = llm
+        self.client = client
+        self.notify_review = notify_review
+
+    async def process_cycle(self) -> ProcessReport:
+        report = ProcessReport()
+        now = now_ts()
+        self.repo.mark_stale_items(now, self.settings.stale_after_hours)
+        self.repo.cleanup_seen(now)
+
+        # ---------- 1) batch scoring of fresh unscored items ----------
+        batch_size = self.settings.score_batch_size
+        unscored = self.repo.get_unscored(batch_size * self.settings.score_batches_per_cycle)
+        for start in range(0, len(unscored), batch_size):
+            batch = unscored[start : start + batch_size]
+            if not batch:
+                continue
+            try:
+                results, llm_result = await score_batch(self.llm, batch)
+            except AllModelsFailed as exc:
+                report.llm_errors += 1
+                log.error("scoring failed for %d items: %s", len(batch), exc)
+                for it in batch:
+                    self.repo.record_attempt_failure(
+                        int(it["id"]), f"scoring failed: {str(exc)[:200]}",
+                        max_attempts=self.settings.max_attempts, now=now,
+                    )
+                break
+            for res in results:
+                new_status = self.repo.set_score(
+                    res.id,
+                    res.score,
+                    res.urgent,
+                    min_score=self.settings.min_score,
+                    cooldown_days=self.settings.rejected_cooldown_days,
+                    now=now,
+                )
+                if new_status == Status.REJECTED.value:
+                    report.rejected_low_score += 1
+                else:
+                    report.scored += 1
+                log.info(
+                    "scored item=%s score=%.1f urgent=%s status=%s by=%s",
+                    res.id, res.score, res.urgent, new_status, llm_result.label,
+                )
+
+        # ---------- 2) rewrite candidates within daily quota ----------
+        now = now_ts()
+        day_start = start_of_day_ts(now, self.settings.timezone)
+        day_end = day_start + 86400
+        used = self.repo.count_today_in_review_or_published(day_start, day_end)
+        slots = max(0, self.settings.daily_cap - used)
+        candidates = self.repo.get_rewrite_candidates(limit=50)
+        selected: list[dict[str, Any]] = []
+        for cand in candidates:
+            if len(selected) >= self.settings.rewrite_per_cycle:
+                break
+            if cand.get("urgent"):
+                if self.settings.urgent_breaks_cap:
+                    selected.append(cand)
+                elif slots > 0:
+                    selected.append(cand)
+                    slots -= 1
+            elif slots > 0:
+                selected.append(cand)
+                slots -= 1
+        log.info(
+            "processing quota used_today=%d cap=%d slots=%d candidates=%d selected=%d",
+            used, self.settings.daily_cap, slots, len(candidates), len(selected),
+        )
+        for item in selected:
+            ok = await self._rewrite_and_prepare(item, now)
+            if ok:
+                report.rewritten += 1
+
+        # ---------- 3) cards that were prepared but not delivered ----------
+        if self.notify_review is not None:
+            for item in self.repo.get_unsent_reviews(limit=5):
+                try:
+                    if await self.notify_review(int(item["id"])):
+                        report.review_cards_resent += 1
+                except Exception as exc:  # noqa: BLE001
+                    log.error("sending review card failed item=%s: %s", item["id"], type(exc).__name__)
+
+        self.repo.set_setting("last_processing_at", str(now))
+        self.repo.log_event(
+            "process",
+            f"scored={report.scored} low={report.rejected_low_score} rewritten={report.rewritten} "
+            f"llm_errors={report.llm_errors}",
+            now,
+        )
+        return report
+
+    async def _rewrite_and_prepare(self, item: Mapping[str, Any], now: int) -> bool:
+        item_id = int(item["id"])
+        version = int(item["version"])
+        status = str(item["status"])
+        if status not in (Status.SCORED.value, Status.STALE.value):
+            return False
+        sources = self.repo.item_sources(item_id)
+        all_sources = [
+            {"source_id": item.get("source_id"), "source_name": item.get("source_name"),
+             "url": item.get("url"), "title": item.get("title")},
+            *sources,
+        ]
+        try:
+            output, llm_result = await rewrite_news(
+                self.llm, item, all_sources, self.settings.prompts_dir, context=f"item={item_id}"
+            )
+        except AllModelsFailed as exc:
+            new_status = self.repo.record_attempt_failure(
+                item_id, f"rewrite failed: {str(exc)[:200]}",
+                max_attempts=self.settings.max_attempts, now=now,
+            )
+            log.error("rewrite failed item=%s new_status=%s: %s", item_id, new_status, exc)
+            return False
+        except Exception as exc:  # noqa: BLE001
+            self.repo.record_attempt_failure(
+                item_id, f"rewrite error: {type(exc).__name__}",
+                max_attempts=self.settings.max_attempts, now=now,
+            )
+            log.exception("unexpected rewrite error item=%s", item_id)
+            return False
+
+        # State transition: scored/stale -> rewritten -> pending_review with version check.
+        moved = self.repo.transition(
+            item_id, Status.REWRITTEN.value,
+            expected_statuses=(Status.SCORED.value, Status.STALE.value),
+            expected_version=version, now=now,
+        )
+        if not moved:
+            log.info("rewrite skipped (concurrent change) item=%s", item_id)
+            return False
+        new_version = self.repo.save_rewrite(
+            item_id, output.title, output.body,
+            origin="rewrite", new_version=False, expected_version=version,
+            expected_statuses=(Status.REWRITTEN.value,),
+            target_status=Status.PENDING_REVIEW.value, now=now,
+        )
+        if new_version is None:
+            log.error("save_rewrite conflict item=%s", item_id)
+            return False
+        fresh = self.repo.get_item(item_id)
+        if fresh:
+            await prepare_image(self.repo, self.settings, fresh, self.client)
+        self.repo.log_event(
+            "rewrite",
+            f"item={item_id} version={new_version} by={llm_result.label} words={len(output.body.split())}",
+            now,
+        )
+        log.info(
+            "rewritten item=%s version=%s by=%s words=%d",
+            item_id, new_version, llm_result.label, len(output.body.split()),
+        )
+        if self.notify_review is not None:
+            try:
+                await self.notify_review(item_id)
+            except Exception as exc:  # noqa: BLE001
+                log.error("review card failed item=%s: %s", item_id, type(exc).__name__)
+        return True

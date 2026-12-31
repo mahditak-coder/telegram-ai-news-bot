@@ -1,0 +1,325 @@
+# ---------------------------------------------------------------------------
+# Configuration for telegram-ai-news-bot
+# Secrets live ONLY in .env. This file is safe to commit.
+# ---------------------------------------------------------------------------
+
+app:
+  name: "DigiVerce AI News"
+  timezone: "Asia/Tehran"          # can be overridden by TIMEZONE in .env
+  db_path: "data/bot.sqlite3"
+  log_dir: "logs"
+  log_level: "INFO"
+  log_max_bytes: 5242880           # 5 MB per log file
+  log_backup_count: 3
+
+# ---------------------------------------------------------------------------
+# LLM providers, tried in order. Each provider lists models in priority order.
+# A provider is used only if enabled=true AND its API key env var is non-empty
+# AND it has at least one model (from models_env or default_models).
+# All providers use the OpenAI-compatible chat-completions API.
+# ---------------------------------------------------------------------------
+llm:
+  retry_base_seconds: 3
+  retry_max_seconds: 30
+  chain:
+    - id: subq
+      enabled: true
+      base_url_env: OPENAI_COMPATIBLE_BASE_URL
+      api_key_env: OPENAI_COMPATIBLE_API_KEY
+      models_env: OPENAI_COMPATIBLE_MODELS
+      retries_per_model: 2
+      timeout_seconds: 150
+      scoring_max_tokens: 3000
+      rewrite_max_tokens: 3500
+      probe_max_tokens: 1800
+      extra_headers: {}
+      extra_body: {}
+      # NOTE: subq-savant-1.4 is a reasoning model and rejects temperature != 1,
+      # so we never send `temperature` unless explicitly set here.
+      temperature: null
+
+    - id: openrouter
+      enabled: false
+      base_url: "https://openrouter.ai/api/v1"
+      api_key_env: OPENROUTER_API_KEY
+      models_env: OPENROUTER_MODELS
+      default_models: []          # e.g. ["openai/gpt-4o-mini"]
+      retries_per_model: 2
+      timeout_seconds: 90
+      scoring_max_tokens: 2000
+      rewrite_max_tokens: 2500
+      probe_max_tokens: 400
+      extra_headers: {}
+      extra_body: {}
+      temperature: 0.4
+
+    - id: groq
+      enabled: false
+      base_url: "https://api.groq.com/openai/v1"
+      api_key_env: GROQ_API_KEY
+      models_env: GROQ_MODELS
+      default_models: []          # e.g. ["llama-3.3-70b-versatile"]
+      retries_per_model: 2
+      timeout_seconds: 60
+      scoring_max_tokens: 1500
+      rewrite_max_tokens: 2000
+      probe_max_tokens: 200
+      extra_headers: {}
+      extra_body: {}
+      temperature: 0.4
+
+    - id: gemini
+      enabled: false
+      base_url: "https://generativelanguage.googleapis.com/v1beta/openai/"
+      api_key_env: GEMINI_API_KEY
+      models_env: GEMINI_MODELS
+      default_models: []          # e.g. ["gemini-2.5-flash"]
+      retries_per_model: 2
+      timeout_seconds: 90
+      scoring_max_tokens: 2000
+      rewrite_max_tokens: 2500
+      probe_max_tokens: 400
+      extra_headers: {}
+      extra_body: {}
+      temperature: 0.4
+
+# ---------------------------------------------------------------------------
+# Collection & processing
+# ---------------------------------------------------------------------------
+collection:
+  interval_minutes: 12             # 10-15 recommended
+  request_timeout_seconds: 25
+  max_age_hours: 48                # ignore feed items older than this (except first-run rule)
+  max_summary_chars: 1400          # only title + summary + link are read from feeds
+  user_agent: "Mozilla/5.0 (Linux; Android 14) telegram-ai-news-bot/1.0"
+
+processing:
+  interval_minutes: 2
+  score_batch_size: 8              # items per single scoring LLM request
+  score_batches_per_cycle: 3       # max scoring requests per 2-minute cycle
+  rewrite_per_cycle: 2             # rewritten items per processing cycle
+  daily_cap: 8                     # 7-10 recommended
+  urgent_breaks_cap: true          # urgent items are exempt from the daily cap
+  stale_after_hours: 12            # older unprocessed items become "stale" / low priority
+  min_score: 4.0                   # below this -> rejected as low_score
+  max_attempts: 4                  # LLM/pipeline attempts before marking failed
+
+dedup:
+  title_similarity_threshold: 0.82
+  compare_window_hours: 72        # only items collected in this window are compared/clustered (same event across sources)
+  rejected_cooldown_days: 7
+
+review:
+  card_delay_seconds: 1.2
+  photo_caption_limit: 1024
+  text_limit: 4096
+
+health:
+  daily_report_time: "06:00"       # HH:MM in app timezone
+  feeds_ok_ratio_warn: 0.6
+
+# ---------------------------------------------------------------------------
+# Image settings
+# ---------------------------------------------------------------------------
+images:
+  enabled: true                    # download original feed image if present
+  download_timeout_seconds: 20
+  max_bytes: 9000000
+  generated:
+    # AI image generation is DISABLED while no key is configured.
+    enabled: false
+    base_url_env: IMAGE_API_BASE_URL
+    api_key_env: IMAGE_API_KEY
+    model_env: IMAGE_API_MODEL
+    size: "1024x1024"
+    timeout_seconds: 120
+    label: "🤖 تصویر ساخته‌شده با هوش مصنوعی"
+
+# ---------------------------------------------------------------------------
+# Sources. weight is a trust score 0..1.
+# - weight >= unverified_below  -> trusted
+# - weight <  unverified_below  -> published with "تأییدنشده" label, or dropped
+#   if drop_low_trust=true.
+# include_keywords (optional): item title/summary must contain at least one
+#   (used for general news feeds such as IRNA/ISNA to keep only tech news).
+# ---------------------------------------------------------------------------
+sources:
+  unverified_below: 0.5
+  drop_low_trust: false
+
+  list:
+    # ---------------- World: AI labs & tech press ----------------
+    - id: techcrunch
+      name: "TechCrunch"
+      url: "https://techcrunch.com/feed/"
+      category: world
+      language: en
+      weight: 0.9
+      enabled: true
+
+    - id: theverge
+      name: "The Verge"
+      url: "https://www.theverge.com/rss/index.xml"
+      category: world
+      language: en
+      weight: 0.9
+      enabled: true
+
+    - id: arstechnica
+      name: "Ars Technica"
+      url: "https://feeds.arstechnica.com/arstechnica/index"
+      category: world
+      language: en
+      weight: 0.9
+      enabled: true
+
+    - id: venturebeat
+      name: "VentureBeat"
+      url: "https://venturebeat.com/category/ai/feed/"
+      category: world
+      language: en
+      weight: 0.85
+      enabled: false   # feed is behind a Vercel bot-check (HTTP 429) from Termux; enable when reachable
+
+    - id: mittr
+      name: "MIT Technology Review"
+      url: "https://www.technologyreview.com/feed/"
+      category: world
+      language: en
+      weight: 0.92
+      enabled: true
+
+    - id: openai
+      name: "OpenAI Blog"
+      url: "https://openai.com/news/rss.xml"
+      category: world
+      language: en
+      weight: 0.95
+      enabled: true
+
+    - id: googleai
+      name: "Google AI Blog"
+      url: "https://blog.google/technology/ai/rss/"
+      category: world
+      language: en
+      weight: 0.95
+      enabled: true
+
+    - id: microsoft
+      name: "Microsoft Blog"
+      url: "https://blogs.microsoft.com/feed/"
+      category: world
+      language: en
+      weight: 0.9
+      enabled: true
+
+    - id: anthropic
+      name: "Anthropic News"
+      url: "https://www.anthropic.com/rss.xml"
+      category: world
+      language: en
+      weight: 0.95
+      enabled: false   # Anthropic has no working public RSS (HTTP 404); enable if they publish one
+
+    - id: meta
+      name: "Meta Newsroom"
+      url: "https://about.fb.com/news/feed/"
+      category: world
+      language: en
+      weight: 0.9
+      enabled: true
+
+    # ---------------- Iran ----------------
+    - id: digiato
+      name: "دیجیاتو"
+      url: "https://digiato.com/feed"
+      category: iran
+      language: fa
+      weight: 0.85
+      enabled: true
+
+    - id: zoomit
+      name: "زومیت"
+      url: "https://www.zoomit.ir/feed/"
+      category: iran
+      language: fa
+      weight: 0.85
+      enabled: true
+
+    - id: peivast
+      name: "پیوست"
+      url: "https://peivast.com/feed/"
+      category: iran
+      language: fa
+      weight: 0.8
+      enabled: true
+
+    - id: irna
+      name: "ایرنا (فناوری)"
+      url: "https://www.irna.ir/rss"
+      category: iran
+      language: fa
+      weight: 0.9
+      enabled: true
+      include_keywords:
+        - "هوش مصنوعی"
+        - "هوش‌مصنوعی"
+        - "فناوری"
+        - "فناور"
+        - "ربات"
+        - "دیجیتال"
+        - "استارتاپ"
+        - "استارت‌آپ"
+        - "اینترنت"
+        - "سایبری"
+        - "تراشه"
+        - "موبایل"
+        - "رایانه"
+        - "کامپیوتر"
+        - "نرم‌افزار"
+        - "سخت‌افزار"
+        - "دانش‌بنیان"
+        - "دانش بنیان"
+        - "ماهواره"
+        - "فضایی"
+        - "گوگل"
+        - "اپل"
+        - "مایکروسافت"
+        - "متاورس"
+        - "بلاکچین"
+        - "رمزارز"
+
+    - id: isna
+      name: "ایسنا (فناوری)"
+      url: "https://www.isna.ir/rss"
+      category: iran
+      language: fa
+      weight: 0.9
+      enabled: true
+      include_keywords:
+        - "هوش مصنوعی"
+        - "هوش‌مصنوعی"
+        - "فناوری"
+        - "فناور"
+        - "ربات"
+        - "دیجیتال"
+        - "استارتاپ"
+        - "استارت‌آپ"
+        - "اینترنت"
+        - "سایبری"
+        - "تراشه"
+        - "موبایل"
+        - "رایانه"
+        - "کامپیوتر"
+        - "نرم‌افزار"
+        - "سخت‌افزار"
+        - "دانش‌بنیان"
+        - "دانش بنیان"
+        - "ماهواره"
+        - "فضایی"
+        - "گوگل"
+        - "اپل"
+        - "مایکروسافت"
+        - "متاورس"
+        - "بلاکچین"
+        - "رمزارز"
