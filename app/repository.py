@@ -10,7 +10,7 @@ from typing import Any, Iterable, Sequence
 
 from .config import SourceConfig
 from .db import Database
-from .timeutil import now_ts
+from .timeutil import format_local, now_ts
 
 
 class Status(str, Enum):
@@ -155,6 +155,52 @@ class Repository:
         )
 
     # ------------------------------------------------------------------
+    # daily counters and last LLM error (used by /status and /diag)
+    # ------------------------------------------------------------------
+    def bump_daily_counter(self, name: str, now: int | None = None, tz_name: str = "Asia/Tehran") -> int:
+        """Increment a per-local-day counter and return the new value."""
+        now = now or now_ts()
+        day = format_local(now, tz_name, "%Y-%m-%d")
+        day_key = f"counter:{name}:day"
+        count_key = f"counter:{name}:count"
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (day_key,)).fetchone()
+            current_day = str(row["value"]) if row else ""
+            if current_day == day:
+                row2 = conn.execute("SELECT value FROM settings WHERE key = ?", (count_key,)).fetchone()
+                count = int(row2["value"]) + 1 if row2 else 1
+            else:
+                count = 1
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (day_key, day),
+            )
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (count_key, str(count)),
+            )
+        return count
+
+    def get_daily_counter(self, name: str, now: int | None = None, tz_name: str = "Asia/Tehran") -> int:
+        now = now or now_ts()
+        day = format_local(now, tz_name, "%Y-%m-%d")
+        current_day = self.get_setting(f"counter:{name}:day", "")
+        if current_day != day:
+            return 0
+        raw = self.get_setting(f"counter:{name}:count", "0") or "0"
+        try:
+            return int(raw)
+        except ValueError:
+            return 0
+
+    def record_llm_error(self, label: str, detail: str, now: int | None = None) -> None:
+        now = now or now_ts()
+        self.set_setting("last_llm_error_at", str(now))
+        self.set_setting("last_llm_error", f"{label}: {detail}"[:300])
+
+    # ------------------------------------------------------------------
     # sources health
     # ------------------------------------------------------------------
     def sync_sources(self, sources: Iterable[SourceConfig], now: int | None = None) -> None:
@@ -236,6 +282,40 @@ class Repository:
         cur = self.db.execute("DELETE FROM seen WHERE expires_at IS NOT NULL AND expires_at <= ?", (now,))
         return cur.rowcount or 0
 
+    def cleanup_old_items(self, now: int | None = None, retention_days: float = 30.0) -> int:
+        """Delete rejected/stale items whose news date is older than retention_days."""
+        now = now or now_ts()
+        cutoff = int(now - float(retention_days) * 86400)
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT id FROM items WHERE status IN ('rejected', 'stale') AND published_at < ?",
+                (cutoff,),
+            ).fetchall()
+            ids = [int(r["id"]) for r in rows]
+            if not ids:
+                return 0
+            placeholders = ",".join("?" for _ in ids)
+            conn.execute(f"DELETE FROM publish_log WHERE item_id IN ({placeholders})", ids)
+            conn.execute(f"DELETE FROM seen WHERE item_id IN ({placeholders})", ids)
+            conn.execute(f"DELETE FROM items WHERE id IN ({placeholders})", ids)
+            return len(ids)
+
+    def reset_for_test(self, item_id: int, now: int | None = None) -> bool:
+        """Re-arm a rejected/failed/rewritten item so /test can run it again."""
+        now = now or now_ts()
+        cur = self.db.execute(
+            "UPDATE items SET status=?, score=NULL, urgent=0, stale=0, reject_reason=NULL, "
+            "review_chat_id=NULL, review_message_id=NULL, review_sent_at=NULL, editing_version=NULL, "
+            "approved_at=NULL, channel_published_at=NULL, channel_message_id=NULL, attempts=0, "
+            "last_error=NULL, updated_at=? WHERE id=? AND status IN ('rejected', 'failed', 'rewritten', 'pending_review')",
+            (Status.FRESH.value, now, item_id),
+        )
+        if cur.rowcount:
+            # A stale publish_log would block nothing for review, but drop it for a clean retest.
+            self.db.execute("DELETE FROM publish_log WHERE item_id = ?", (item_id,))
+            return True
+        return False
+
     def cooldown_until(self, now: int | None = None, days: float = 7.0) -> int:
         return int((now or now_ts()) + days * 86400)
 
@@ -268,6 +348,10 @@ class Repository:
 
     def get_item(self, item_id: int) -> dict[str, Any] | None:
         row = self.db.query_one("SELECT * FROM items WHERE id = ?", (item_id,))
+        return dict(row) if row else None
+
+    def get_item_by_url(self, canonical_url: str) -> dict[str, Any] | None:
+        row = self.db.query_one("SELECT * FROM items WHERE canonical_url = ?", (canonical_url,))
         return dict(row) if row else None
 
     def recent_items(self, since_ts: int) -> list[dict[str, Any]]:
@@ -360,6 +444,20 @@ class Repository:
     def counts_by_status(self) -> dict[str, int]:
         rows = self.db.query_all("SELECT status, COUNT(*) AS n FROM items GROUP BY status")
         return {str(r["status"]): int(r["n"]) for r in rows}
+
+    def rejected_reason_counts(self) -> dict[str, int]:
+        rows = self.db.query_all(
+            "SELECT COALESCE(reject_reason, 'unknown') AS reason, COUNT(*) AS n FROM items "
+            "WHERE status = 'rejected' GROUP BY COALESCE(reject_reason, 'unknown') ORDER BY n DESC, reason ASC"
+        )
+        return {str(r["reason"]): int(r["n"]) for r in rows}
+
+    def latest_item_error(self) -> dict[str, Any] | None:
+        row = self.db.query_one(
+            "SELECT id, last_error, updated_at FROM items WHERE last_error IS NOT NULL AND last_error != '' "
+            "ORDER BY updated_at DESC LIMIT 1"
+        )
+        return dict(row) if row else None
 
     def queue_count(self) -> int:
         placeholders = ",".join("?" for _ in QUEUE_STATUSES)

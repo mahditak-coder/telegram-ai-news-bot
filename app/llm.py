@@ -141,6 +141,8 @@ class LLMClient:
         retry_max_seconds: float = 30.0,
         sleep_fn: Callable[[float], Awaitable[Any]] | None = None,
         client_factory: Callable[[LLMTarget], Any] | None = None,
+        on_request: Callable[[str, str], None] | None = None,
+        on_error: Callable[[str, str], None] | None = None,
     ) -> None:
         self.targets = list(targets)
         self.retry_base_seconds = max(0.0, retry_base_seconds)
@@ -148,6 +150,24 @@ class LLMClient:
         self._sleep = sleep_fn or asyncio.sleep
         self._client_factory = client_factory or self._default_client
         self._clients: dict[str, Any] = {}
+        self._on_request = on_request
+        self._on_error = on_error
+
+    def _notify_request(self, provider_id: str, model: str) -> None:
+        if self._on_request is None:
+            return
+        try:
+            self._on_request(provider_id, model)
+        except Exception:  # noqa: BLE001 - stats must never break the LLM call
+            log.debug("on_request callback failed", exc_info=True)
+
+    def _notify_error(self, label: str, detail: str) -> None:
+        if self._on_error is None:
+            return
+        try:
+            self._on_error(label, detail)
+        except Exception:  # noqa: BLE001
+            log.debug("on_error callback failed", exc_info=True)
 
     @classmethod
     def from_settings(cls, settings: Settings, **kwargs: Any) -> "LLMClient":
@@ -245,12 +265,15 @@ class LLMClient:
             raise AllModelsFailed("no LLM targets configured")
         errors: list[str] = []
         total_attempts = 0
+        last_label = ""
+        last_desc = ""
         for target in self.targets:
             tokens = self._max_tokens(target, purpose, max_tokens)
             attempts_allowed = 1 + max(0, target.retries_per_model)
             for attempt in range(1, attempts_allowed + 1):
                 total_attempts += 1
                 started = time.monotonic()
+                self._notify_request(target.provider_id, target.model)
                 try:
                     text = await self._call(target, messages, tokens)
                     elapsed = time.monotonic() - started
@@ -263,6 +286,7 @@ class LLMClient:
                                      target=target, attempts=attempt)
                 except Exception as exc:  # noqa: BLE001
                     desc = _describe_error(exc)
+                    last_label, last_desc = target.label, desc
                     errors.append(f"{target.label}: {desc}")
                     retryable = is_retryable(exc) or isinstance(exc, LLMError)
                     if retryable and attempt < attempts_allowed:
@@ -278,6 +302,7 @@ class LLMClient:
                         "LLM target %s failed (%s); switching to next target", target.label, desc,
                     )
                     break
+        self._notify_error(last_label or "llm", last_desc or "all targets failed")
         raise AllModelsFailed("all LLM targets failed: " + "; ".join(errors[-4:]), errors)
 
     async def generate_json(
@@ -293,11 +318,14 @@ class LLMClient:
         if not self.targets:
             raise AllModelsFailed("no LLM targets configured")
         errors: list[str] = []
+        last_label = ""
+        last_desc = ""
         for target in self.targets:
             tokens = self._max_tokens(target, purpose, max_tokens)
             attempts_allowed = 1 + max(0, target.retries_per_model)
             for attempt in range(1, attempts_allowed + 1):
                 started = time.monotonic()
+                self._notify_request(target.provider_id, target.model)
                 try:
                     text = await self._call(target, messages, tokens)
                     parsed = extract_json(text)
@@ -313,6 +341,7 @@ class LLMClient:
                                              target=target, attempts=attempt)
                 except Exception as exc:  # noqa: BLE001
                     desc = _describe_error(exc) if not isinstance(exc, ValueError) else f"invalid output: {exc}"
+                    last_label, last_desc = target.label, desc
                     errors.append(f"{target.label}: {desc}")
                     retryable = isinstance(exc, ValueError) or is_retryable(exc) or isinstance(exc, LLMError)
                     if retryable and attempt < attempts_allowed:
@@ -326,4 +355,5 @@ class LLMClient:
                         continue
                     log.warning("LLM target %s failed (%s); switching to next target", target.label, desc)
                     break
+        self._notify_error(last_label or "llm", last_desc or "all targets failed")
         raise AllModelsFailed("all LLM targets failed: " + "; ".join(errors[-4:]), errors)

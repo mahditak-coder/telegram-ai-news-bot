@@ -48,8 +48,10 @@ def test_text_longer_than_1024_is_sent_without_photo():
     assert 1024 < d.length <= 4096
 
 
-def test_exactly_1024_still_uses_photo_and_1025_does_not():
+def test_exactly_1024_still_uses_photo_and_one_more_switches_to_text():
     base = format_post(make_item(body_fa=""), SOURCES)
+    assert base.mode == "photo"
+    assert "📷 عکس:" in base.plain
     # Build a body that makes the total plain text exactly 1024 characters.
     # A non-empty body adds a blank-line separator ("\n\n") between title and body.
     filler_needed = 1024 - base.length - 2
@@ -57,11 +59,14 @@ def test_exactly_1024_still_uses_photo_and_1025_does_not():
     d = format_post(item, SOURCES)
     assert d.length == 1024
     assert d.mode == "photo"
+    assert "📷 عکس:" in d.plain
 
     item2 = make_item(body_fa="ا" * (filler_needed + 1))
     d2 = format_post(item2, SOURCES)
-    assert d2.length == 1025
     assert d2.mode == "text"
+    assert d2.has_photo is True
+    assert "📷 عکس:" not in d2.plain  # photo credit only appears when photo is attached
+    assert d2.length <= 4096
 
 
 def test_very_long_text_is_truncated_to_4096_and_keeps_source_footer():
@@ -95,5 +100,5 @@ def test_review_card_never_exceeds_4096_even_with_header_and_long_body():
     item = make_item(body_fa="متن طولانی " * 1200, score=9.0, urgent=True)
     card = format_card(item, SOURCES, text_limit=4096, extra_header="✅ منتشر شد\n" * 5)
     assert len(card) <= 4096
-    assert "خبر #7" in card
+    assert "خبر #۷" in card
     assert "فوری" in card

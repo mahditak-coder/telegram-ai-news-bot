@@ -1,0 +1,105 @@
+from __future__ import annotations
+
+from app.post import format_card, format_post
+from app.review import review_keyboard
+
+
+def make_card_item(**over):
+    item = {
+        "id": 12,
+        "source_id": "techcrunch",
+        "source_name": "TechCrunch",
+        "title": "OpenAI launches a new model",
+        "title_fa": "اوپن‌ای‌آی مدل تازه‌ای معرفی کرد",
+        "body_fa": "پاراگراف اول دربارهٔ مدل تازه است.\n\nپاراگراف دوم دربارهٔ زمان عرضه است.",
+        "summary": "OpenAI launched a new model.",
+        "url": "https://techcrunch.com/news?utm_source=x&a=1",
+        "score": 8.0,
+        "urgent": False,
+        "stale": False,
+        "unverified": False,
+        "ai_image": False,
+        "image_bytes": None,
+        "image_source": None,
+        "version": 1,
+    }
+    item.update(over)
+    return item
+
+
+SOURCES = [
+    {"source_id": "theverge", "source_name": "The Verge", "url": "https://theverge.com/x", "title": "t"},
+]
+
+
+def test_review_card_layout_status_title_paragraphs_source_link_score_id():
+    card = format_card(make_card_item(urgent=True), SOURCES)
+    lines = card.split("\n")
+    assert lines[0] == "📝 پیش‌نویس خبر  🔴 فوری"
+    assert "<b>اوپن‌ای‌آی مدل تازه‌ای معرفی کرد</b>" in card
+    assert "پاراگراف اول دربارهٔ مدل تازه است.\n\nپاراگراف دوم دربارهٔ زمان عرضه است." in card
+    assert "┈┈┈┈┈┈┈┈┈┈┈┈┈┈" in card
+    assert "🏷 منبع: TechCrunch، The Verge" in card
+    assert '<a href="https://techcrunch.com/news?utm_source=x&amp;a=1">لینک خبر اصلی</a>' in card
+    assert "⭐ امتیاز: ۸ از ۱۰" in card
+    assert card.rstrip().endswith("🆔 خبر #۱۲")
+    # clean, minimal card: source comes before score and item id at the very end
+    assert card.index("🏷 منبع") < card.index("⭐ امتیاز") < card.index("🆔 خبر")
+
+
+def test_review_card_escapes_html_and_only_renders_http_links():
+    item = make_card_item(
+        title_fa="عنوان <b>خطرناک</b> & تست",
+        body_fa="متن با <script>alert(1)</script> و & علامت",
+        url="javascript:alert(1)",
+        score=8.5,
+        stale=True,
+    )
+    card = format_card(item, SOURCES)
+    assert "&lt;b&gt;خطرناک&lt;/b&gt;" in card
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in card
+    assert "<script>" not in card and "<b>خطرناک</b>" not in card
+    assert "&amp;" in card
+    assert "<a " not in card and "javascript:" not in card
+    assert "⏳ کهنه" in card
+    assert "⭐ امتیاز: ۸.۵ از ۱۰" in card
+
+
+def test_review_card_status_header_keeps_urgent_marker_and_escapes_header():
+    card = format_card(
+        make_card_item(urgent=True), SOURCES, extra_header="✅ منتشر شد <تست>"
+    )
+    assert card.split("\n", 1)[0] == "✅ منتشر شد &lt;تست&gt;  🔴 فوری"
+    assert "فوری" in card
+
+
+def test_review_keyboard_has_clean_short_labels_in_required_rows():
+    kb = review_keyboard(7, 2)
+    rows = [[btn.text for btn in row] for row in kb.inline_keyboard]
+    assert rows == [
+        ["✅ تأیید", "❌ رد"],
+        ["✏️ ویرایش", "🔄 بازنویسی"],
+        ["🚫 انصراف"],
+    ]
+    callbacks = [[btn.callback_data for btn in row] for row in kb.inline_keyboard]
+    assert callbacks == [
+        ["rv:approve:7:2", "rv:reject:7:2"],
+        ["rv:edit:7:2", "rv:rewrite:7:2"],
+        ["rv:cancel:7:2"],
+    ]
+
+
+def test_photo_credit_for_original_and_og_images_but_not_ai_generated():
+    item = make_card_item(image_bytes=b"fake-image", image_source="og")
+    d = format_post(item, SOURCES)
+    assert d.mode == "photo"
+    assert "📌 منبع: TechCrunch، The Verge" in d.plain
+    assert "📷 عکس: TechCrunch، The Verge" in d.plain
+
+    item_orig = make_card_item(image_bytes=b"fake-image", image_source="original")
+    assert "📷 عکس:" in format_post(item_orig, SOURCES).plain
+
+    item_ai = make_card_item(image_bytes=b"fake-image", image_source="generated", ai_image=True)
+    ai_post = format_post(item_ai, SOURCES)
+    assert "📷 عکس:" not in ai_post.plain
+    assert "🤖 تصویر ساخته‌شده با هوش مصنوعی" in ai_post.plain

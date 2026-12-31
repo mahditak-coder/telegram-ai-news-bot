@@ -11,7 +11,7 @@ from typing import Any, Awaitable, Callable, Mapping, Sequence
 import httpx
 
 from .config import Settings, SourceConfig
-from .dedup import find_duplicate, normalize_title, normalize_url
+from .dedup import find_cross_language_duplicate, find_duplicate, normalize_title, normalize_url
 from .images import prepare_image
 from .llm import AllModelsFailed, LLMClient
 from .repository import ItemDraft, Repository, Status, seen_keys
@@ -32,6 +32,7 @@ class CollectReport:
     entries: int = 0
     new_items: int = 0
     duplicates_merged: int = 0
+    cross_language_merged: int = 0
     skipped_seen: int = 0
     skipped_old: int = 0
     skipped_undated: int = 0
@@ -53,16 +54,15 @@ class Collector:
         self.settings = settings
         self.client = client
 
-    async def collect(self) -> CollectReport:
-        report = CollectReport()
-        now = now_ts()
-        installed_at = self.repo.ensure_installed_at(now)
-        self.repo.cleanup_seen(now)
+    async def _fetch_all(
+        self, now: int
+    ) -> tuple[list[tuple[SourceConfig, FeedItem]], int, list[tuple[SourceConfig, str]], int]:
+        """Fetch every enabled feed concurrently and record source health."""
         self.repo.sync_sources(self.settings.sources, now)
         sources = [s for s in self.settings.sources if s.enabled and s.url]
         if not sources:
             log.warning("collection: no enabled sources")
-            return report
+            return [], 0, [], 0
 
         sem = asyncio.Semaphore(6)
 
@@ -83,17 +83,50 @@ class Collector:
 
         results = await asyncio.gather(*(one(s) for s in sources))
         fetched: list[tuple[SourceConfig, FeedItem]] = []
+        failures: list[tuple[SourceConfig, str]] = []
+        ok_count = 0
+        entries = 0
         for src, items, entry_count, error in results:
             if error is not None:
-                report.sources_failed += 1
+                failures.append((src, error))
                 self.repo.record_source_failure(src.id, error, now)
                 log.warning("source failed id=%s url=%s error=%s", src.id, src.url, error)
                 continue
-            report.sources_ok += 1
-            report.entries += int(entry_count or 0)
+            ok_count += 1
+            entries += int(entry_count or 0)
             self.repo.record_source_success(src.id, int(entry_count or 0), now)
             for it in items:
                 fetched.append((src, it))
+        return fetched, ok_count, failures, entries
+
+    async def fetch_latest_for_test(self, limit: int = 30) -> list[tuple[SourceConfig, FeedItem, int]]:
+        """Fetch enabled feeds and return the newest dated entries (no age/installed filter)."""
+        now = now_ts()
+        fetched, _ok, _failures, _entries = await self._fetch_all(now)
+        candidates: list[tuple[SourceConfig, FeedItem, int]] = []
+        for src, item in fetched:
+            if item.published_at is None:
+                continue
+            published_at = int(item.published_at)
+            if published_at <= 0:
+                continue
+            if published_at > now + 3600:
+                published_at = now
+            candidates.append((src, item, published_at))
+        candidates.sort(key=lambda entry: (entry[2], entry[0].id), reverse=True)
+        return candidates[: max(1, int(limit))]
+
+    async def collect(self) -> CollectReport:
+        report = CollectReport()
+        now = now_ts()
+        installed_at = self.repo.ensure_installed_at(now)
+        self.repo.cleanup_seen(now)
+        fetched, ok_count, failures, entries = await self._fetch_all(now)
+        report.sources_ok = ok_count
+        report.sources_failed = len(failures)
+        report.entries = entries
+        if not fetched and not failures:
+            return report
 
         # Existing items used for URL/title/similarity/event-cluster dedup.
         existing: list[dict[str, Any]] = self.repo.recent_items(
@@ -101,6 +134,7 @@ class Collector:
         )
         min_published = now - int(self.settings.max_age_hours * 3600)
         min_published = max(min_published, installed_at)
+        day_start_ts = start_of_day_ts(now, self.settings.timezone)
 
         # Oldest first so the earliest report of an event becomes the primary item.
         fetched.sort(key=lambda pair: (pair[1].published_at or 0, pair[0].id))
@@ -159,6 +193,43 @@ class Collector:
                 )
                 continue
 
+            # Cross-language duplicate of an item collected today: merge as a secondary source.
+            xl_match, xl_info = find_cross_language_duplicate(
+                item.language, item.title, item.summary, existing, day_start_ts
+            )
+            if xl_match is not None:
+                status = str(xl_match.get("status") or "")
+                if status == Status.REJECTED.value:
+                    report.skipped_seen += 1
+                    continue
+                if src.id == xl_match.get("source_id"):
+                    report.skipped_seen += 1
+                    self.repo.record_seen(keys, item_id=None, reason="duplicate_same_source_cross_language",
+                                          expires_at=None, now=now)
+                    continue
+                added = self.repo.add_item_source(
+                    int(xl_match["id"]),
+                    source_id=src.id,
+                    source_name=src.name,
+                    url=item.url,
+                    title=item.title,
+                    weight=src.weight,
+                    now=now,
+                )
+                self.repo.refresh_unverified(int(xl_match["id"]), self.settings.unverified_below)
+                self.repo.record_seen(keys, item_id=int(xl_match["id"]),
+                                      reason="duplicate_merged_cross_language", expires_at=None, now=now)
+                if added:
+                    report.duplicates_merged += 1
+                    report.cross_language_merged += 1
+                else:
+                    report.skipped_seen += 1
+                log.info(
+                    "dedup merged cross-language id=%s by=%s shared=%s",
+                    xl_match["id"], src.id, xl_info.get("total", 0),
+                )
+                continue
+
             if self.repo.is_seen(keys, now):
                 report.skipped_seen += 1
                 continue
@@ -197,8 +268,11 @@ class Collector:
                     "canonical_url": canonical_url,
                     "title_norm": title_norm,
                     "title": item.title,
+                    "summary": item.summary,
+                    "language": item.language,
                     "status": Status.FRESH.value,
                     "fetched_at": now,
+                    "created_at": now,
                     "published_at": published_at,
                     "source_id": src.id,
                     "source_name": src.name,
@@ -213,13 +287,14 @@ class Collector:
         self.repo.log_event(
             "collect",
             f"ok={report.sources_ok} fail={report.sources_failed} new={report.new_items} "
-            f"merged={report.duplicates_merged} stale={stale_marked}",
+            f"merged={report.duplicates_merged} xlang={report.cross_language_merged} stale={stale_marked}",
             now,
         )
         log.info(
-            "collection done sources_ok=%d sources_failed=%d entries=%d new=%d merged=%d seen=%d old=%d stale=%d",
+            "collection done sources_ok=%d sources_failed=%d entries=%d new=%d merged=%d xlang=%d seen=%d old=%d stale=%d",
             report.sources_ok, report.sources_failed, report.entries, report.new_items,
-            report.duplicates_merged, report.skipped_seen, report.skipped_old, stale_marked,
+            report.duplicates_merged, report.cross_language_merged, report.skipped_seen,
+            report.skipped_old, stale_marked,
         )
         return report
 
@@ -256,6 +331,7 @@ class Processor:
                 results, llm_result = await score_batch(self.llm, batch)
             except AllModelsFailed as exc:
                 report.llm_errors += 1
+                self.repo.record_llm_error("scoring", str(exc), now)
                 log.error("scoring failed for %d items: %s", len(batch), exc)
                 for it in batch:
                     self.repo.record_attempt_failure(
@@ -328,6 +404,91 @@ class Processor:
         )
         return report
 
+    async def process_test_item(self, item_id: int) -> tuple[bool, str]:
+        """Force one existing/new item through score -> rewrite -> review card.
+
+        Ignores the daily cap and low-score rejection so ``/test`` always yields a real
+        review card for the admin (score is clamped up only in this test path).
+        """
+        now = now_ts()
+        item = self.repo.get_item(item_id)
+        if not item:
+            return False, "not_found"
+        status = str(item["status"])
+        if status == Status.PUBLISHED.value:
+            return False, "already_published"
+        if status in (Status.APPROVED.value, Status.PUBLISHING.value):
+            return False, "already_approved"
+        if status == Status.REJECTED.value:
+            return False, "rejected"
+        if status == Status.FAILED.value:
+            return False, "failed"
+        if status == Status.EDITING.value:
+            self.repo.cancel_editing(item_id, now)
+            item = self.repo.get_item(item_id) or item
+            status = str(item["status"])
+
+        if status == Status.PENDING_REVIEW.value and item.get("title_fa"):
+            if self.notify_review is None:
+                return False, "no_notifier"
+            try:
+                sent = await self.notify_review(item_id)
+            except Exception as exc:  # noqa: BLE001
+                log.error("test card failed item=%s: %s", item_id, type(exc).__name__)
+                return False, "card_failed"
+            return (True, "card_sent") if sent else (False, "card_failed")
+
+        if status in (Status.FRESH.value, Status.STALE.value):
+            score_val = item.get("score")
+            urgent_val = bool(item.get("urgent"))
+            if score_val is None:
+                try:
+                    results, _llm_result = await score_batch(self.llm, [item])
+                except AllModelsFailed as exc:
+                    self.repo.record_llm_error("scoring", str(exc), now)
+                    self.repo.record_attempt_failure(
+                        item_id, f"scoring failed: {str(exc)[:200]}",
+                        max_attempts=self.settings.max_attempts, now=now,
+                    )
+                    return False, "scoring_failed"
+                except Exception as exc:  # noqa: BLE001
+                    self.repo.record_llm_error("scoring", f"{type(exc).__name__}: {exc}", now)
+                    self.repo.record_attempt_failure(
+                        item_id, f"scoring error: {type(exc).__name__}",
+                        max_attempts=self.settings.max_attempts, now=now,
+                    )
+                    return False, "scoring_failed"
+                score_val = float(results[0].score)
+                urgent_val = bool(results[0].urgent)
+            # Keep the real score when it is already high enough; only lift low scores in test mode.
+            forced_score = max(float(score_val), float(self.settings.min_score))
+            new_status = self.repo.set_score(
+                item_id, forced_score, urgent_val, min_score=float(self.settings.min_score), now=now
+            )
+            if new_status == Status.REJECTED.value:
+                # Extremely defensive: set_score should not reject clamped scores.
+                self.repo.update_fields(item_id, {"status": Status.SCORED.value, "score": forced_score}, now=now)
+                new_status = Status.SCORED.value
+            self.repo.log_event(
+                "test_score",
+                f"item={item_id} score={forced_score:.1f} urgent={urgent_val} status={new_status}",
+                now,
+            )
+            item = self.repo.get_item(item_id) or item
+            status = str(item["status"])
+
+        if status not in (Status.SCORED.value, Status.STALE.value):
+            return False, f"bad_status:{status}"
+
+        ok = await self._rewrite_and_prepare(item, now)
+        if not ok:
+            fresh = self.repo.get_item(item_id) or {}
+            return False, str(fresh.get("last_error") or "rewrite_failed")
+        fresh = self.repo.get_item(item_id) or {}
+        if fresh.get("status") != Status.PENDING_REVIEW.value or not fresh.get("review_message_id"):
+            return False, "card_failed"
+        return True, "rewritten"
+
     async def _rewrite_and_prepare(self, item: Mapping[str, Any], now: int) -> bool:
         item_id = int(item["id"])
         version = int(item["version"])
@@ -345,6 +506,7 @@ class Processor:
                 self.llm, item, all_sources, self.settings.prompts_dir, context=f"item={item_id}"
             )
         except AllModelsFailed as exc:
+            self.repo.record_llm_error("rewrite", str(exc), now)
             new_status = self.repo.record_attempt_failure(
                 item_id, f"rewrite failed: {str(exc)[:200]}",
                 max_attempts=self.settings.max_attempts, now=now,
@@ -352,6 +514,7 @@ class Processor:
             log.error("rewrite failed item=%s new_status=%s: %s", item_id, new_status, exc)
             return False
         except Exception as exc:  # noqa: BLE001
+            self.repo.record_llm_error("rewrite", f"{type(exc).__name__}: {exc}", now)
             self.repo.record_attempt_failure(
                 item_id, f"rewrite error: {type(exc).__name__}",
                 max_attempts=self.settings.max_attempts, now=now,

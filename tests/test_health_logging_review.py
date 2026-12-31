@@ -88,9 +88,8 @@ def test_review_keyboards_and_callback_data_roundtrip():
         "rv:approve:42:3", "rv:reject:42:3", "rv:edit:42:3", "rv:rewrite:42:3", "rv:cancel:42:3",
     ]
     labels = [btn.text for row in kb.inline_keyboard for btn in row]
-    assert any("تأیید" in x for x in labels) and any("رد" in x for x in labels)
-    assert any("ویرایش متن" in x for x in labels) and any("بازنویسی دوباره" in x for x in labels)
-    assert any("انصراف" in x for x in labels)
+    assert labels == ["✅ تأیید", "❌ رد", "✏️ ویرایش", "🔄 بازنویسی", "🚫 انصراف"]
+    assert [len(row) for row in kb.inline_keyboard] == [2, 2, 1]
 
     for data, expected in [("rv:approve:42:3", ("approve", 42, 3)), ("rv:rewrite:7:12", ("rewrite", 7, 12))]:
         assert parse_callback(data) == expected

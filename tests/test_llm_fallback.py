@@ -187,3 +187,39 @@ def test_extract_json_tolerates_fences_and_surrounding_text():
 def test_target_repr_hides_api_key():
     t = make_target("p1", "model-a", "https://one.test/v1")
     assert "sk-test-secret" not in repr(t)
+
+
+@pytest.mark.asyncio
+async def test_request_and_error_callbacks_fire_for_stats_and_last_error():
+    backend = MockBackend({
+        "https://one.test/v1": [
+            error_response(503, "server_error", "unavailable"),
+            httpx.Response(200, json=completion("OK")),
+        ],
+    })
+    requests: list[tuple[str, str]] = []
+    errors: list[tuple[str, str]] = []
+    client = LLMClient(
+        [make_target("p1", "model-a", "https://one.test/v1", retries=1)],
+        retry_base_seconds=0.0, sleep_fn=SleepRecorder(), client_factory=backend.factory,
+        on_request=lambda provider, model: requests.append((provider, model)),
+        on_error=lambda label, detail: errors.append((label, detail)),
+    )
+    result = await client.complete_raw([{"role": "user", "content": "hi"}])
+    assert result.text == "OK"
+    assert requests == [("p1", "model-a"), ("p1", "model-a")]  # counted per actual attempt
+    assert errors == []
+
+    failing_backend = MockBackend({
+        "https://one.test/v1": [error_response(503, "server_error", "unavailable")],
+    })
+    failing = LLMClient(
+        [make_target("p1", "model-a", "https://one.test/v1", retries=0)],
+        retry_base_seconds=0.0, sleep_fn=SleepRecorder(), client_factory=failing_backend.factory,
+        on_request=lambda provider, model: requests.append((provider, model)),
+        on_error=lambda label, detail: errors.append((label, detail)),
+    )
+    with pytest.raises(AllModelsFailed):
+        await failing.complete_raw([{"role": "user", "content": "hi"}])
+    assert len(requests) == 3
+    assert errors and errors[-1][0] == "p1/model-a" and "503" in errors[-1][1]

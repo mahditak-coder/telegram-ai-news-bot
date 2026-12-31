@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import logging
 
+import httpx
 from aiogram import Bot
 
 from .config import Settings
+from .post import is_http_url
 from .repository import Repository
 from .timeutil import format_age, format_local, now_ts
 
@@ -68,3 +70,30 @@ async def send_daily_health(bot: Bot, settings: Settings, repo: Repository) -> b
     except Exception as exc:  # noqa: BLE001
         log.error("daily health message failed: %s", type(exc).__name__)
         return False
+
+
+async def ping_healthcheck(settings: Settings, client: httpx.AsyncClient | None = None) -> bool:
+    """Send one GET request to HEALTHCHECK_PING_URL when configured.
+
+    Empty setting -> no network call at all. Errors are logged and never raised;
+    the URL itself is never logged because it usually contains a secret token.
+    """
+    url = (settings.healthcheck_ping_url or "").strip()
+    if not url:
+        return False
+    if not is_http_url(url):
+        log.warning("healthcheck ping skipped: URL is not http/https")
+        return False
+    own_client = client is None
+    http = client or httpx.AsyncClient(timeout=10.0, follow_redirects=True)
+    try:
+        response = await http.get(url, timeout=10.0)
+        ok = 200 <= int(response.status_code) < 400
+        log.info("healthcheck ping done status=%s", response.status_code)
+        return ok
+    except Exception as exc:  # noqa: BLE001
+        log.warning("healthcheck ping failed: %s", type(exc).__name__)
+        return False
+    finally:
+        if own_client:
+            await http.aclose()

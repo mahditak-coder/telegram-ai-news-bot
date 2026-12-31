@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import calendar
 import html
 import logging
@@ -142,15 +143,33 @@ async def fetch_feed(
     now: int | None = None,
 ) -> tuple[list[FeedItem], int]:
     """Fetch and parse one feed. Returns (items, number_of_entries)."""
-    try:
-        response = await client.get(
-            source.url,
-            timeout=timeout,
-            follow_redirects=True,
-            headers={"Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, */*"},
-        )
-    except httpx.HTTPError as exc:
-        raise FeedError(f"network error: {type(exc).__name__}: {exc}") from exc
+    feed_url = (source.url or "").strip()
+    if not feed_url.startswith(("http://", "https://")):
+        raise FeedError("invalid feed url (only http/https allowed)")
+    response = None
+    last_error: Exception | None = None
+    for attempt in range(1, 3):
+        try:
+            response = await client.get(
+                feed_url,
+                timeout=timeout,
+                follow_redirects=True,
+                headers={"Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, */*"},
+            )
+        except httpx.HTTPError as exc:
+            last_error = exc
+            response = None
+            if attempt < 2:
+                await asyncio.sleep(1.0)
+                continue
+            raise FeedError(f"network error: {type(exc).__name__}: {exc}") from exc
+        # Google News occasionally rate-limits Termux IPs with a transient 429/5xx.
+        if response.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+            await asyncio.sleep(1.0)
+            continue
+        break
+    if response is None:
+        raise FeedError(f"network error: {type(last_error).__name__ if last_error else 'unknown'}")
     if response.status_code >= 400:
         raise FeedError(f"HTTP {response.status_code}")
     content = response.content

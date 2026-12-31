@@ -26,7 +26,7 @@ def review_keyboard(item_id: int, version: int) -> InlineKeyboardMarkup:
 
     return InlineKeyboardMarkup(inline_keyboard=[
         [btn("✅ تأیید", "approve"), btn("❌ رد", "reject")],
-        [btn("✏️ ویرایش متن", "edit"), btn("🔄 بازنویسی دوباره", "rewrite")],
+        [btn("✏️ ویرایش", "edit"), btn("🔄 بازنویسی", "rewrite")],
         [btn("🚫 انصراف", "cancel")],
     ])
 
@@ -67,12 +67,18 @@ async def send_review_card(bot: Bot, repo: Repository, settings: Settings, item_
     if settings.card_delay_seconds > 0:
         await asyncio.sleep(settings.card_delay_seconds)
     text = card_text(item, repo.item_sources(item_id), settings)
-    msg = await bot.send_message(
-        chat_id=settings.admin_user_id,
-        text=text,
-        reply_markup=review_keyboard(item_id, int(item["version"])),
-    )
+    try:
+        msg = await bot.send_message(
+            chat_id=settings.admin_user_id,
+            text=text,
+            parse_mode="HTML",
+            reply_markup=review_keyboard(item_id, int(item["version"])),
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.error("sending review card failed item=%s: %s", item_id, type(exc).__name__)
+        raise
     repo.mark_review_sent(item_id, settings.admin_user_id, int(msg.message_id), now_ts())
+    log.info("review card sent item=%s chat=%s message_id=%s", item_id, settings.admin_user_id, msg.message_id)
     return int(msg.message_id)
 
 
@@ -87,6 +93,7 @@ async def edit_card_safe(
             chat_id=chat_id,
             message_id=int(message_id),
             text=text,
+            parse_mode="HTML",
             reply_markup=reply_markup,
         )
         return True

@@ -149,3 +149,245 @@ def passes_keyword_filter(title: str, summary: str, include: Iterable[str], excl
     if include_list:
         return any(k in text for k in include_list)
     return True
+
+
+# ---------------------------------------------------------------------------
+# Cross-language duplicate detection (English <-> Persian)
+# ---------------------------------------------------------------------------
+# Canonical entity ids and their aliases in English/Persian. Both sides are
+# normalised with normalize_match_text before matching so ZWNJ/Arabic letters
+# and punctuation do not matter.
+_ENTITY_ALIASES_RAW: dict[str, tuple[str, ...]] = {
+    "openai": ("openai", "open ai", "chatgpt", "اوپن‌ای‌آی", "اوپنای‌آی", "اوپنای", "اوپن ای آی"),
+    "google": ("google", "alphabet", "گوگل", "آلفابت"),
+    "microsoft": ("microsoft", "msft", "مایکروسافت"),
+    "apple": ("apple", "اپل", "ایپل"),
+    "meta": ("meta", "facebook", "متا", "فیسبوک", "فیس بوک"),
+    "anthropic": ("anthropic", "آنتروپیک", "انتروپیک"),
+    "samsung": ("samsung", "سامسونگ"),
+    "nvidia": ("nvidia", "انویدیا", "انویدا"),
+    "tesla": ("tesla", "تسلا"),
+    "amazon": ("amazon", "aws", "آمازون"),
+    "xai": ("xai", "x ai", "ایکس ای", "ایکسای"),
+    "intel": ("intel", "اینتل"),
+    "amd": ("amd", "ای ام دی", "ای‌ام‌دی"),
+    "qualcomm": ("qualcomm", "کوالکام"),
+    "huawei": ("huawei", "هواوی"),
+    "xiaomi": ("xiaomi", "شیائومی"),
+    "sony": ("sony", "سونی"),
+    "ibm": ("ibm", "آی بی ام", "آی‌بی‌ام"),
+    "oracle": ("oracle", "اوراکل"),
+    "tsmc": ("tsmc", "تی اس ام سی", "تی‌اس‌ام‌سی"),
+    "deepseek": ("deepseek", "دیپسیک", "دیپ سیک"),
+    "mistral": ("mistral", "میسترال"),
+    "perplexity": ("perplexity", "پرپلکسیتی"),
+    "tiktok": ("tiktok", "تیک تاک", "تیک‌تاک"),
+    "telegram": ("telegram", "تلگرام"),
+    "whatsapp": ("whatsapp", "واتساپ", "واتس اپ"),
+    "youtube": ("youtube", "یوتیوب"),
+    "twitter": ("twitter", "توییتر"),
+    "spacex": ("spacex", "اسپیس ایکس", "اسپیس‌ایکس"),
+    "starlink": ("starlink", "استارلینک"),
+    "instagram": ("instagram", "اینستاگرام"),
+    "gpt": ("gpt", "chatgpt", "جی پی تی", "جی‌پی‌تی", "جیپیتی", "چت جی پی تی", "چت‌جی‌پی‌تی"),
+    "gemini": ("gemini", "جمینای", "جمنای"),
+    "claude": ("claude", "کلود"),
+    "llama": ("llama", "لاما"),
+    "grok": ("grok", "گروک"),
+    "copilot": ("copilot", "کوپایلت", "کوپیلوت"),
+    "iphone": ("iphone", "آیفون", "ایفون"),
+    "android": ("android", "اندروید"),
+    "windows": ("windows", "ویندوز"),
+    "galaxy": ("galaxy", "گلکسی"),
+    "pixel": ("pixel", "پیکسل"),
+    "siri": ("siri", "سیری"),
+    "alexa": ("alexa", "الکسا"),
+    "snapchat": ("snapchat", "اسنپ چت"),
+}
+
+_TOPIC_ALIASES_RAW: dict[str, tuple[str, ...]] = {
+    "ai": ("ai", "artificial intelligence", "هوش مصنوعی", "هوشمصنوعی", "هوش‌مصنوعی"),
+    "model": ("model", "models", "llm", "language model", "مدل", "مدل زبانی", "مدل زبانی بزرگ"),
+    "chip": ("chip", "chips", "semiconductor", "تراشه", "نیمه رسانا", "نیمه‌رسانا"),
+    "security": (
+        "security", "cyber", "cybersecurity", "breach", "hack", "hacked", "vulnerability",
+        "امنیت", "سایبری", "آسیب‌پذیری", "آسیب پذیری", "هک", "نفوذ", "نشت داده",
+    ),
+    "phone": ("phone", "smartphone", "mobile", "گوشی", "موبایل", "تلفن همراه"),
+    "robot": ("robot", "robotics", "ربات", "رباتیک"),
+    "cloud": ("cloud", "cloud computing", "ابر", "رایانش ابری"),
+    "data": ("data", "داده", "دیتا"),
+    "funding": ("funding", "investment", "invest", "سرمایه‌گذاری", "سرمایه گذاری", "جذب سرمایه"),
+    "startup": ("startup", "startups", "استارتاپ", "استارت‌آپ", "استارت آپ"),
+    "regulation": (
+        "regulation", "law", "lawsuit", "court", "مقررات", "قانون", "دادگاه", "شکایت", "تنظیم‌گری", "تنظیم گری",
+    ),
+    "acquisition": ("acquisition", "acquire", "acquires", "buyout", "خرید", "ادغام", "مالکیت"),
+    "satellite": ("satellite", "satellites", "space", "ماهواره", "فضا", "فضایی"),
+    "ev": ("electric vehicle", "electric vehicles", "ev", "evs", "خودروی برقی", "خودرو برقی", "خودروی الکتریکی"),
+    "launch": (
+        "launch", "launches", "launched", "release", "releases", "released", "unveil", "unveils", "unveiled",
+        "رونمایی", "معرفی", "عرضه", "منتشر", "انتشار",
+    ),
+    "update": ("update", "updates", "upgrade", "upgrades", "به‌روزرسانی", "به روزرسانی", "ارتقا"),
+    "open_source": ("open source", "open-source", "متن باز", "اوپن سورس"),
+    "earnings": ("earnings", "revenue", "profits", "درآمد", "سود", "فروش"),
+    "layoff": ("layoff", "layoffs", "اخراج", "تعدیل نیرو"),
+    "energy": ("energy", "battery", "batteries", "انرژی", "باتری"),
+    "health": ("health", "medical", "سلامت", "پزشکی"),
+    "developer": ("developer", "developers", "api", "توسعه‌دهنده", "توسعه دهنده", "برنامه‌نویس"),
+    "image": ("image", "images", "photo", "vision", "تصویر", "عکس"),
+    "video": ("video", "videos", "ویدیو", "ویدئو"),
+    "search": ("search", "جستجو", "جست‌وجو", "جست و جو"),
+    "education": ("education", "school", "university", "آموزش", "دانشگاه", "مدرسه"),
+    "government": ("government", "federal", "دولت", "فدرال", "کنگره", "congress"),
+}
+
+
+def _normalize_alias(value: str) -> str:
+    return normalize_match_text(value)
+
+
+def _build_alias_tables() -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, str]]:
+    ent_alias: dict[str, str] = {}
+    ent_token: dict[str, str] = {}
+    for canonical, aliases in _ENTITY_ALIASES_RAW.items():
+        cid = f"ent:{canonical}"
+        for alias in (canonical, *aliases):
+            norm = _normalize_alias(alias)
+            if not norm:
+                continue
+            ent_alias[norm] = cid
+            if " " not in norm:
+                ent_token[norm] = cid
+    topic_alias: dict[str, str] = {}
+    topic_token: dict[str, str] = {}
+    for canonical, aliases in _TOPIC_ALIASES_RAW.items():
+        cid = f"topic:{canonical}"
+        for alias in aliases:
+            norm = _normalize_alias(alias)
+            if not norm:
+                continue
+            topic_alias[norm] = cid
+            if " " not in norm:
+                topic_token[norm] = cid
+    return ent_alias, ent_token, topic_alias, topic_token
+
+
+_ENT_ALIASES, _ENT_TOKENS, _TOPIC_ALIASES, _TOPIC_TOKENS = _build_alias_tables()
+_LATIN_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:[-+._][A-Za-z0-9]+)*")
+
+
+def _phrase_in_padded(padded: str, phrase: str) -> bool:
+    if not phrase:
+        return False
+    if " " in phrase:
+        return f" {phrase} " in padded
+    if phrase.isascii():
+        return re.search(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", padded) is not None
+    return f" {phrase} " in padded
+
+
+def extract_cross_language_concepts(text: str) -> tuple[set[str], set[str]]:
+    """Extract canonical entities and topic concepts from English or Persian text."""
+    raw = str(text or "")
+    normalized = normalize_match_text(raw)
+    padded = f" {normalized} "
+    entities: set[str] = set()
+    topics: set[str] = set()
+
+    for phrase, cid in _ENT_ALIASES.items():
+        if _phrase_in_padded(padded, phrase):
+            entities.add(cid)
+    for phrase, cid in _TOPIC_ALIASES.items():
+        if _phrase_in_padded(padded, phrase):
+            topics.add(cid)
+
+    # Proper nouns / product names written in Latin anywhere in the text
+    # (e.g. "OpenAI" in an English title or "GPT-5" in a Persian title).
+    for match in _LATIN_WORD_RE.finditer(raw):
+        token = match.group(0)
+        if not (any(ch.isupper() for ch in token[1:]) or any(ch.isdigit() for ch in token)):
+            continue
+        for part in normalized_part_tokens(token):
+            if len(part) < 2 or part in STOPWORDS:
+                continue
+            if part in _ENT_TOKENS:
+                entities.add(_ENT_TOKENS[part])
+            elif part in _TOPIC_TOKENS:
+                topics.add(_TOPIC_TOKENS[part])
+            elif part.isdigit():
+                continue
+            elif len(part) >= 3:
+                entities.add(f"ent:{part}")
+    return entities, topics
+
+
+def normalized_part_tokens(token: str) -> list[str]:
+    return [t for t in normalize_match_text(token).split() if t]
+
+
+def cross_language_shared(
+    new_language: str, new_title: str, new_summary: str,
+    other_language: str, other_title: str, other_summary: str,
+) -> tuple[set[str], set[str]]:
+    """Shared entity/topic concepts between two items in different languages."""
+    if not new_language or not other_language or new_language == other_language:
+        return set(), set()
+    new_ent, new_top = extract_cross_language_concepts(f"{new_title}\n{new_summary[:600]}")
+    other_ent, other_top = extract_cross_language_concepts(f"{other_title}\n{other_summary[:600]}")
+    return new_ent & other_ent, new_top & other_top
+
+
+def find_cross_language_duplicate(
+    language: str,
+    title: str,
+    summary: str,
+    existing: Iterable[Mapping[str, Any]],
+    day_start_ts: int,
+    *,
+    min_entities: int = 2,
+    min_shared: int = 3,
+) -> tuple[Mapping[str, Any] | None, dict[str, Any]]:
+    """Match a new item with today's item from another language source.
+
+    A match requires either at least two shared company/product entities, or at
+    least three shared concepts (with at least one entity, or three shared topics).
+    Returns (matched_item, info) where info contains the shared concepts.
+    """
+    new_ent, new_top = extract_cross_language_concepts(f"{title}\n{str(summary or '')[:600]}")
+    best: Mapping[str, Any] | None = None
+    best_info: dict[str, Any] = {}
+    best_key = (0, 0)
+    if not new_ent and not new_top:
+        return None, {}
+    for item in existing:
+        other_lang = str(item.get("language") or "")
+        if not other_lang or other_lang == language:
+            continue
+        ts = int(item.get("fetched_at") or item.get("created_at") or 0)
+        if ts < day_start_ts:
+            continue
+        other_ent, other_top = extract_cross_language_concepts(
+            f"{item.get('title') or ''}\n{str(item.get('summary') or '')[:600]}"
+        )
+        shared_ent = new_ent & other_ent
+        shared_top = new_top & other_top
+        total = len(shared_ent) + len(shared_top)
+        is_dup = (
+            len(shared_ent) >= min_entities
+            or (len(shared_ent) >= 1 and total >= min_shared)
+            or len(shared_top) >= 3
+        )
+        if not is_dup:
+            continue
+        key = (len(shared_ent), total)
+        if key > best_key:
+            best = item
+            best_key = key
+            best_info = {
+                "shared_entities": sorted(shared_ent),
+                "shared_topics": sorted(shared_top),
+                "total": total,
+            }
+    return best, best_info

@@ -39,11 +39,11 @@ llm:
       temperature: null
 
     - id: openrouter
-      enabled: false
+      enabled: true
       base_url: "https://openrouter.ai/api/v1"
       api_key_env: OPENROUTER_API_KEY
       models_env: OPENROUTER_MODELS
-      default_models: []          # e.g. ["openai/gpt-4o-mini"]
+      default_models: ["openai/gpt-4o-mini", "google/gemini-2.5-flash"]
       retries_per_model: 2
       timeout_seconds: 90
       scoring_max_tokens: 2000
@@ -54,11 +54,11 @@ llm:
       temperature: 0.4
 
     - id: groq
-      enabled: false
+      enabled: true
       base_url: "https://api.groq.com/openai/v1"
       api_key_env: GROQ_API_KEY
       models_env: GROQ_MODELS
-      default_models: []          # e.g. ["llama-3.3-70b-versatile"]
+      default_models: ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
       retries_per_model: 2
       timeout_seconds: 60
       scoring_max_tokens: 1500
@@ -69,11 +69,11 @@ llm:
       temperature: 0.4
 
     - id: gemini
-      enabled: false
+      enabled: true
       base_url: "https://generativelanguage.googleapis.com/v1beta/openai/"
       api_key_env: GEMINI_API_KEY
       models_env: GEMINI_MODELS
-      default_models: []          # e.g. ["gemini-2.5-flash"]
+      default_models: ["gemini-2.5-flash", "gemini-2.0-flash"]
       retries_per_model: 2
       timeout_seconds: 90
       scoring_max_tokens: 2000
@@ -118,6 +118,10 @@ health:
   daily_report_time: "06:00"       # HH:MM in app timezone
   feeds_ok_ratio_warn: 0.6
 
+maintenance:
+  retention_days: 30               # delete rejected/stale items older than this (based on published_at)
+  interval_hours: 24               # how often the cleanup job runs
+
 # ---------------------------------------------------------------------------
 # Image settings
 # ---------------------------------------------------------------------------
@@ -125,6 +129,12 @@ images:
   enabled: true                    # download original feed image if present
   download_timeout_seconds: 20
   max_bytes: 9000000
+  og_image:
+    # For important items without any feed image, fetch the article page and use og:image.
+    enabled: true
+    min_score: 7.0
+    timeout_seconds: 10
+    max_bytes: 300000              # only the first ~300 KB of HTML is read; full text is never stored
   generated:
     # AI image generation is DISABLED while no key is configured.
     enabled: false
@@ -175,11 +185,12 @@ sources:
 
     - id: venturebeat
       name: "VentureBeat"
-      url: "https://venturebeat.com/category/ai/feed/"
+      # Direct feed is behind a bot-check from Termux; Google News search feed is reliable.
+      url: "https://news.google.com/rss/search?q=site:venturebeat.com+AI+when:7d&hl=en-US&gl=US&ceid=US:en"
       category: world
       language: en
       weight: 0.85
-      enabled: false   # feed is behind a Vercel bot-check (HTTP 429) from Termux; enable when reachable
+      enabled: true
 
     - id: mittr
       name: "MIT Technology Review"
@@ -215,11 +226,12 @@ sources:
 
     - id: anthropic
       name: "Anthropic News"
-      url: "https://www.anthropic.com/rss.xml"
+      # Anthropic has no working public RSS; use Google News search feed.
+      url: "https://news.google.com/rss/search?q=Anthropic+when:7d&hl=en-US&gl=US&ceid=US:en"
       category: world
       language: en
       weight: 0.95
-      enabled: false   # Anthropic has no working public RSS (HTTP 404); enable if they publish one
+      enabled: true
 
     - id: meta
       name: "Meta Newsroom"

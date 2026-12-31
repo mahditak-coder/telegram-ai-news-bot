@@ -17,7 +17,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 from .bot import BotContext, build_router
 from .config import Settings, load_settings
 from .db import Database
-from .health import send_daily_health
+from .health import ping_healthcheck, send_daily_health
 from .llm import LLMClient
 from .logging_setup import setup_logging
 from .pipeline import Collector, Processor
@@ -88,7 +88,21 @@ async def run_bot(settings: Settings | None = None) -> None:
         log.warning("recovered %d interrupted publish(es) as failed/unknown (not auto-resent)", interrupted)
     log.info("installed_at=%s (news older than this are ignored)", installed_at)
 
-    llm = LLMClient.from_settings(settings)
+    def on_llm_request(provider_id: str, model: str) -> None:
+        try:
+            repo.bump_daily_counter("llm_requests", tz_name=settings.timezone)
+        except Exception:  # noqa: BLE001 - stats must never break model calls
+            log.debug("could not bump LLM request counter", exc_info=True)
+
+    def on_llm_error(label: str, detail: str) -> None:
+        try:
+            repo.record_llm_error(label, detail)
+        except Exception:  # noqa: BLE001
+            log.debug("could not record LLM error", exc_info=True)
+
+    llm = LLMClient.from_settings(
+        settings, on_request=on_llm_request, on_error=on_llm_error
+    )
     http = httpx.AsyncClient(
         timeout=httpx.Timeout(settings.request_timeout_seconds),
         headers={"User-Agent": settings.user_agent},
@@ -131,6 +145,23 @@ async def run_bot(settings: Settings | None = None) -> None:
         except Exception:  # noqa: BLE001
             log.exception("health job crashed")
 
+    async def job_cleanup() -> None:
+        try:
+            removed = repo.cleanup_old_items(now_ts(), settings.maintenance_retention_days)
+            if removed:
+                log.info("maintenance cleanup removed=%d items", removed)
+                repo.log_event("cleanup", f"removed={removed} retention_days={settings.maintenance_retention_days}")
+        except Exception:  # noqa: BLE001
+            log.exception("maintenance cleanup job crashed")
+
+    async def job_ping() -> None:
+        if not settings.healthcheck_ping_url:
+            return
+        try:
+            await ping_healthcheck(settings, http)
+        except Exception:  # noqa: BLE001
+            log.exception("healthcheck ping job crashed")
+
     base_now = datetime.now(tz=tz)
     scheduler.add_job(
         job_collect, IntervalTrigger(minutes=settings.interval_minutes, timezone=tz),
@@ -147,10 +178,23 @@ async def run_bot(settings: Settings | None = None) -> None:
         job_health, CronTrigger(hour=hh, minute=mm, timezone=tz),
         id="daily_health", max_instances=1, coalesce=True, misfire_grace_time=3600,
     )
+    scheduler.add_job(
+        job_cleanup, IntervalTrigger(hours=settings.maintenance_interval_hours, timezone=tz),
+        id="maintenance_cleanup", max_instances=1, coalesce=True, misfire_grace_time=3600,
+        next_run_time=base_now + timedelta(seconds=45),
+    )
+    if settings.healthcheck_ping_url:
+        scheduler.add_job(
+            job_ping, CronTrigger(hour=hh, minute=mm, second=30, timezone=tz),
+            id="healthcheck_ping", max_instances=1, coalesce=True, misfire_grace_time=3600,
+        )
 
     # ---------------- dispatcher ----------------
     dp = Dispatcher()
-    ctx = BotContext(settings=settings, repo=repo, llm=llm, publisher=publisher)
+    ctx = BotContext(
+        settings=settings, repo=repo, llm=llm, publisher=publisher,
+        collector=collector, processor=processor, http=http,
+    )
     dp.include_router(build_router(ctx, bot))
 
     # ---------------- startup sequence ----------------

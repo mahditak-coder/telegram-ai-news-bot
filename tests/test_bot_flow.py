@@ -10,6 +10,7 @@ import dataclasses
 from datetime import datetime, timezone
 from typing import Any
 
+import httpx
 import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
@@ -23,9 +24,13 @@ from aiogram.methods import (
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
 from app.bot import BotContext, build_router
+from app.config import SourceConfig
+from app.pipeline import Processor
 from app.publisher import Publisher
 from app.repository import Status, seen_keys
-from app.timeutil import now_ts
+from app.review import send_review_card
+from app.sources import FeedItem
+from app.timeutil import now_ts, start_of_day_ts
 from conftest import insert_item
 from test_pipeline import FakeLLM
 
@@ -117,7 +122,15 @@ def harness(repo, settings):
     dp = Dispatcher()
     dp.include_router(build_router(ctx, bot))
     return {"repo": repo, "settings": s, "session": session, "bot": bot, "sender": sender, "dp": dp,
-            "llm": llm, "publisher": publisher, "card": None}
+            "llm": llm, "publisher": publisher, "card": None, "ctx": ctx}
+
+
+class FakeCollector:
+    def __init__(self, candidates: list[tuple[SourceConfig, FeedItem, int]]) -> None:
+        self.candidates = candidates
+
+    async def fetch_latest_for_test(self, limit: int = 30):
+        return list(self.candidates[:limit])
 
 
 @pytest.mark.asyncio
@@ -242,12 +255,158 @@ async def test_commands_pause_resume_status_start(harness):
     await dp.feed_update(bot, text_update(41, "/resume", message_id=911))
     assert repo.is_paused() is False
     await dp.feed_update(bot, text_update(42, "/start", message_id=912))
-    assert "دستورات" in (session.calls_of(SendMessage)[-1].text or "")
+    start_text = session.calls_of(SendMessage)[-1].text or ""
+    assert "دستورات" in start_text and "/test" in start_text and "/diag" in start_text
     await dp.feed_update(bot, text_update(43, "/status", message_id=913))
     status_text = session.calls_of(SendMessage)[-1].text or ""
     assert "وضعیت سیستم" in status_text and "▶️ فعال" in status_text
     assert "0/8" in status_text  # daily cap is shown as used/cap
+    for section in ("وضعیت", "صف", "امروز", "سلامت منابع", "مدل", "درخواست مدل"):
+        assert section in status_text
     # Plain text while nothing is being edited is ignored silently.
     before = len(session.calls)
     await dp.feed_update(bot, text_update(44, "سلام", message_id=914))
+    assert len(session.calls) == before
+
+
+@pytest.mark.asyncio
+async def test_test_command_ignores_first_run_and_daily_cap_sends_card_and_approve_publishes(harness):
+    repo, dp, bot, session, sender, settings, llm, ctx = (
+        harness[k] for k in ("repo", "dp", "bot", "session", "sender", "settings", "llm", "ctx")
+    )
+    now = now_ts()
+    repo.set_setting("installed_at", str(now))
+    # Fill the non-urgent daily cap so /test must bypass it.
+    for i in range(8):
+        make_review_item(repo, 100 + i)
+    day_start = start_of_day_ts(now, settings.timezone)
+    assert repo.count_today_in_review_or_published(day_start, day_start + 86400) == 8
+
+    src = SourceConfig(id="src1", name="Source One", url="https://s1.test/feed", weight=0.9)
+    old_published = now - 30 * 86400  # older than installed_at: normal collector would skip it
+    feed_item = FeedItem(
+        title="OpenAI launches an experimental model for developers",
+        url="https://s1.test/test-story",
+        canonical_url="https://s1.test/test-story",
+        title_norm="openai launches an experimental model for developers",
+        summary="OpenAI announced an experimental model today.",
+        published_at=old_published,
+        image_url=None,
+        language="en",
+    )
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(404)))
+
+    async def notify(item_id: int) -> bool:
+        return (await send_review_card(bot, repo, settings, item_id)) is not None
+
+    ctx.collector = FakeCollector([(src, feed_item, old_published)])
+    ctx.processor = Processor(repo, settings, llm, mock_http, notify_review=notify)
+    ctx.http = mock_http
+    try:
+        await dp.feed_update(bot, text_update(50, "/test", message_id=950))
+    finally:
+        await mock_http.aclose()
+
+    item = repo.get_item_by_url("https://s1.test/test-story")
+    assert item is not None
+    assert item["status"] == Status.PENDING_REVIEW.value
+    assert item["score"] >= settings.min_score and item["title_fa"]
+    assert item["review_message_id"]
+    cards = [m for m in session.calls_of(SendMessage) if "پیش‌نویس خبر" in (m.text or "")]
+    assert cards, "a real review card must be sent by /test"
+    card = cards[-1]
+    assert "<b>" in (card.text or "") and "HTML" in str(card.parse_mode)
+    assert "Source One" in (card.text or "")
+    # Approve the card created by /test -> published to channel once.
+    await dp.feed_update(bot, callback_update(51, f"rv:approve:{item['id']}:1"))
+    assert repo.get_item(item["id"])["status"] == Status.PUBLISHED.value
+    assert sender.calls == [(item["id"], "text")]
+
+
+@pytest.mark.asyncio
+async def test_test_command_rearms_latest_rejected_item_and_skips_published(harness):
+    repo, dp, bot, session, settings, llm, ctx = (
+        harness[k] for k in ("repo", "dp", "bot", "session", "settings", "llm", "ctx")
+    )
+    now = now_ts()
+    repo.set_setting("installed_at", str(now))
+    published_id = insert_item(repo, url="https://s2.test/already-published", title="Published AI story",
+                               source_id="src2", source_name="Source Two",
+                               published_at=now - 100, fetched_at=now)
+    repo.update_fields(published_id, {"status": Status.PUBLISHED.value}, now=now)
+    rejected_id = insert_item(repo, url="https://s2.test/was-rejected", title="OpenAI model story",
+                              source_id="src2", source_name="Source Two",
+                              published_at=now - 200, fetched_at=now)
+    repo.set_score(rejected_id, 2.0, False, min_score=4.0, now=now)
+    assert repo.get_item(rejected_id)["status"] == Status.REJECTED.value
+
+    src = SourceConfig(id="src2", name="Source Two", url="https://s2.test/feed", weight=0.9)
+    newest = FeedItem(
+        title="Published AI story", url="https://s2.test/already-published",
+        canonical_url="https://s2.test/already-published", title_norm="published ai story",
+        summary="Already sent to the channel.", published_at=now - 100, image_url=None, language="en",
+    )
+    older = FeedItem(
+        title="OpenAI model story", url="https://s2.test/was-rejected",
+        canonical_url="https://s2.test/was-rejected", title_norm="openai model story",
+        summary="Was rejected earlier but /test must still produce a real card.",
+        published_at=now - 200, image_url=None, language="en",
+    )
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(404)))
+
+    async def notify(item_id: int) -> bool:
+        return (await send_review_card(bot, repo, settings, item_id)) is not None
+
+    ctx.collector = FakeCollector([(src, newest, now - 100), (src, older, now - 200)])
+    ctx.processor = Processor(repo, settings, llm, mock_http, notify_review=notify)
+    ctx.http = mock_http
+    try:
+        await dp.feed_update(bot, text_update(55, "/test", message_id=955))
+    finally:
+        await mock_http.aclose()
+
+    assert repo.get_item(published_id)["status"] == Status.PUBLISHED.value
+    item = repo.get_item(rejected_id)
+    assert item["status"] == Status.PENDING_REVIEW.value
+    assert item["title_fa"] and item["review_message_id"]
+    cards = [m for m in session.calls_of(SendMessage) if "پیش‌نویس خبر" in (m.text or "")]
+    assert len(cards) == 1 and "Source Two" in (cards[0].text or "")
+
+
+@pytest.mark.asyncio
+async def test_diag_command_shows_counts_reasons_escaped_error_and_times(harness):
+    repo, dp, bot, session, settings = (harness[k] for k in ("repo", "dp", "bot", "session", "settings"))
+    now = now_ts()
+    low_id = insert_item(repo, url="https://example.com/diag-low", title="AI low score story",
+                         published_at=now - 300, fetched_at=now)
+    repo.set_score(low_id, 2.0, False, min_score=4.0, now=now)
+    admin_rej = insert_item(repo, url="https://example.com/diag-admin", title="AI admin rejected story",
+                            published_at=now - 300, fetched_at=now)
+    repo.reject_item(admin_rej, 1, "rejected_by_admin", cooldown_until=now + 86400, now=now)
+    insert_item(repo, url="https://example.com/diag-fresh", title="AI fresh story",
+                published_at=now - 200, fetched_at=now)
+    repo.set_setting("last_collection_at", str(now - 120))
+    repo.set_setting("last_processing_at", str(now - 60))
+    repo.record_llm_error("scoring", "<script>alert(1)</script> HTTP 429", now=now)
+
+    await dp.feed_update(bot, text_update(60, "/diag", message_id=960))
+    msg = session.calls_of(SendMessage)[-1]
+    text = msg.text or ""
+    assert "گزارش تشخیصی" in text
+    assert "تازه (fresh): 1" in text and "ردشده (rejected): 2" in text
+    assert "امتیاز پایین" in text and "low_score" in text
+    assert "رد توسط ناظر" in text and "rejected_by_admin" in text
+    assert "&lt;script&gt;" in text and "<script>" not in text
+    assert "آخرین خطای مدل" in text and "HTTP 429" in text
+    assert "آخرین جمع‌آوری" in text and "آخرین پردازش" in text
+    assert "درخواست‌های مدل امروز" in text
+    assert "HTML" in str(msg.parse_mode)
+
+
+@pytest.mark.asyncio
+async def test_non_admin_cannot_run_test_or_diag(harness):
+    repo, dp, bot, session = (harness[k] for k in ("repo", "dp", "bot", "session"))
+    before = len(session.calls)
+    await dp.feed_update(bot, text_update(70, "/test", user=STRANGER, message_id=970))
+    await dp.feed_update(bot, text_update(71, "/diag", user=STRANGER, message_id=971))
     assert len(session.calls) == before

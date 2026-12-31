@@ -116,7 +116,18 @@ class Settings:
     images_enabled: bool = True
     image_download_timeout_seconds: float = 20.0
     image_max_bytes: int = 9_000_000
+    image_og_enabled: bool = True
+    image_og_min_score: float = 7.0
+    image_og_timeout_seconds: float = 10.0
+    image_og_max_bytes: int = 300_000
     image_gen: ImageGenConfig = field(default_factory=ImageGenConfig)
+
+    # maintenance
+    maintenance_retention_days: float = 30.0
+    maintenance_interval_hours: float = 24.0
+
+    # optional daily uptime ping (e.g. healthchecks.io)
+    healthcheck_ping_url: str = field(default="", repr=False)
 
     # directories
     prompts_dir: Path = Path("prompts")
@@ -129,6 +140,8 @@ class Settings:
         vals.extend(p.api_key for p in self.chain)
         if self.image_gen.api_key:
             vals.append(self.image_gen.api_key)
+        if self.healthcheck_ping_url:
+            vals.append(self.healthcheck_ping_url)
         return tuple(v for v in dict.fromkeys(vals) if v and len(v) >= 6)
 
     def missing_required(self) -> list[str]:
@@ -217,6 +230,8 @@ def load_settings(
     health = raw.get("health", {})
     images = raw.get("images", {})
     gen_raw = images.get("generated", {}) or {}
+    og_raw = images.get("og_image", {}) or {}
+    maint = raw.get("maintenance", {}) or {}
     src_raw = raw.get("sources", {}) or {}
     # Support both `sources: {list: [...], unverified_below: ...}` and a plain list.
     if isinstance(src_raw, list):
@@ -389,7 +404,14 @@ def load_settings(
         images_enabled=bool(images.get("enabled", True)),
         image_download_timeout_seconds=float(images.get("download_timeout_seconds", 20)),
         image_max_bytes=int(images.get("max_bytes", 9_000_000)),
+        image_og_enabled=bool(og_raw.get("enabled", True)),
+        image_og_min_score=float(og_raw.get("min_score", 7.0)),
+        image_og_timeout_seconds=float(og_raw.get("timeout_seconds", 10)),
+        image_og_max_bytes=max(1024, int(og_raw.get("max_bytes", 300_000))),
         image_gen=image_gen,
+        maintenance_retention_days=float(maint.get("retention_days", 30)),
+        maintenance_interval_hours=float(maint.get("interval_hours", 24)),
+        healthcheck_ping_url=_env_get(environ, "HEALTHCHECK_PING_URL"),
         prompts_dir=_resolve(base, str(app.get("prompts_dir", "prompts"))),
         env_secret_values=tuple(dict.fromkeys(secret_values)),
     )

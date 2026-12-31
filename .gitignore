@@ -21,6 +21,7 @@ data/
 *.sqlite3
 logs/
 *.log
+backups/
 
 # OS / editors
 .DS_Store
