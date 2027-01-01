@@ -106,10 +106,12 @@ def make_legacy_v2_db(path: Path, *, source_rows: list[dict] | None = None,
         "    in_config INTEGER NOT NULL DEFAULT 1,\n",
         "    removed_at INTEGER\n",
         "    next_attempt_at INTEGER,\n",
+        "    image_prompt TEXT,\n",
     ):
         schema = schema.replace(fragment, "")
     schema = schema.replace("    updated_at INTEGER NOT NULL,\n);", "    updated_at INTEGER NOT NULL\n);")
     assert "next_attempt_at" not in schema.replace("review_next_attempt_at", "")
+    assert "image_prompt" not in schema
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)

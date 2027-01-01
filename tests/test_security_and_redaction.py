@@ -427,7 +427,7 @@ def test_readonly_database_guards_and_no_filesystem_side_effects(tmp_path):
     ro = Database(path, readonly=True)
     try:
         assert ro.query_one("SELECT value FROM settings WHERE key='k'")["value"] == "v"
-        assert int(ro.query_one("PRAGMA user_version")[0]) == 4
+        assert int(ro.query_one("PRAGMA user_version")[0]) == 5
         with pytest.raises(sqlite3.OperationalError, match="read-only"):
             ro.migrate()
         with pytest.raises(sqlite3.OperationalError, match="readonly"):
@@ -471,6 +471,7 @@ def test_readonly_database_legacy_schema_is_not_migrated_and_stays_untouched(tmp
         assert ro.query_one("SELECT name FROM sources WHERE id='legacy_source'")["name"] == "Legacy Source"
         cols = {str(r[1]) for r in ro.query_all("PRAGMA table_info(items)")}
         assert "next_attempt_at" not in cols
+        assert "image_prompt" not in cols
         with pytest.raises(sqlite3.OperationalError, match="read-only"):
             ro.migrate()
     finally:

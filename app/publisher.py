@@ -80,12 +80,14 @@ class Publisher:
         bot: Bot | None = None,
         send_post: SendPostFn | None = None,
         client: httpx.AsyncClient | None = None,
+        llm: Any | None = None,
     ) -> None:
         self.repo = repo
         self.settings = settings
         self.bot = bot
         self._send_post = send_post
         self.client = client
+        self.llm = llm
 
     # ------------------------------------------------------------------
     async def _default_send(self, item: dict[str, Any], delivery: Delivery) -> int:
@@ -123,17 +125,18 @@ class Publisher:
         """
         # Prepare the image only for items that were actually approved (never for drafts
         # rejected at review), and before claiming publish so a crash during image fetch
-        # cannot leave a false "unknown publish" state.
+        # cannot leave a false "unknown publish" state. Generated images are persisted on
+        # the row; retries/restarts reuse them without calling the image service again.
         item = self.repo.get_item(item_id)
         if (
             item is not None
-            and self.client is not None
             and str(item.get("status")) == Status.APPROVED.value
             and int(item.get("version", -1)) == int(version)
-            and not item.get("image_bytes")
         ):
             try:
-                await prepare_image(self.repo, self.settings, item, self.client)
+                await prepare_image(
+                    self.repo, self.settings, item, self.client, llm=self.llm
+                )
             except Exception as exc:  # noqa: BLE001 - publish must still work without an image
                 log.warning("image preparation failed item=%s: %s", item_id, type(exc).__name__)
             item = self.repo.get_item(item_id)

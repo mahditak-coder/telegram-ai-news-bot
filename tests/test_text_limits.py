@@ -16,7 +16,8 @@ def make_item(**over):
         "urgent": False,
         "stale": False,
         "unverified": False,
-        "ai_image": False,
+        "ai_image": True,
+        "image_source": "generated",
         "image_bytes": b"fake-image-bytes",
         "version": 1,
     }
@@ -46,6 +47,7 @@ def test_short_post_with_photo_fits_caption_limit():
     assert "TechCrunch" not in d.plain and "The Verge" not in d.plain
     assert "TechCrunch" not in d.html and "The Verge" not in d.html
     assert "📌 منبع" not in d.plain and "📷 عکس" not in d.plain
+    assert "تصویر ساخته‌شده با هوش مصنوعی" not in d.plain
 
 
 def test_text_longer_than_1024_is_sent_without_photo():
@@ -100,16 +102,33 @@ def test_without_image_short_text_is_sent_as_text():
     assert "📡 @DigiVerc" in d.plain
 
 
-def test_ai_image_and_unverified_labels_and_html_escaping():
+def test_ai_image_has_no_public_label_and_unverified_label_and_escaping_work():
     item = make_item(ai_image=True, unverified=True, title_fa="عنوان <خطرناک> & تست", body_fa="متن با <b> تگ")
     d = format_post(item, [])
-    assert "🤖 تصویر ساخته‌شده با هوش مصنوعی" in d.plain
+    assert "🤖 تصویر ساخته‌شده با هوش مصنوعی" not in d.plain
+    assert "تصویر ساخته‌شده با هوش مصنوعی" not in d.plain
     assert "⚠️ تأییدنشده" in d.plain
     assert "TechCrunch" not in d.plain
     assert "&lt;خطرناک&gt;" in d.html
     assert "&amp;" in d.html
     assert "<b> تگ" not in d.html
     assert d.plain.endswith("📡 @DigiVerc")
+
+
+def test_source_or_og_images_are_never_used_in_public_posts():
+    for source in ("original", "og", None):
+        item = make_item(image_bytes=b"source-image", ai_image=False, image_source=source)
+        d = format_post(item, SOURCES)
+        assert d.mode == "text" and d.has_photo is False
+        assert "<b>" in d.html
+
+    # Even a row with ai_image set but no bytes falls back to text.
+    no_bytes = make_item(image_bytes=None, ai_image=True, image_source="generated")
+    assert format_post(no_bytes, SOURCES).mode == "text"
+
+    # A mismatched ai_image flag on a legacy source image is still never published.
+    mismatch = make_item(image_bytes=b"legacy", ai_image=True, image_source="original")
+    assert format_post(mismatch, SOURCES).mode == "text"
 
 
 def test_channel_handle_is_configurable_normalized_and_html_escaped():

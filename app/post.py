@@ -11,7 +11,6 @@ from urllib.parse import urlsplit
 from .config import DEFAULT_CHANNEL_HANDLE
 from .timeutil import format_local
 
-AI_IMAGE_LABEL = "🤖 تصویر ساخته‌شده با هوش مصنوعی"
 UNVERIFIED_LABEL = "⚠️ تأییدنشده"
 CARD_SEPARATOR = "┈┈┈┈┈┈ ✨ ┈┈┈┈┈┈"
 DEFAULT_TOPIC_EMOJI = "📰"
@@ -188,15 +187,14 @@ def footer_plain(
 ) -> list[str]:
     """Footer for public channel posts.
 
-    Deliberately contains no news-source names or photo credits: the public
-    template is minimal (optional safety labels, separator, channel handle).
-    Source names stay visible only on the private admin review card.
+    Deliberately contains no news-source names, photo credits or AI-image
+    labels: the public template stays clean (optional unverified label,
+    separator, channel handle). Source names stay visible only on the private
+    admin review card.
     """
     lines: list[str] = []
     if item.get("unverified"):
         lines.append(UNVERIFIED_LABEL)
-    if item.get("ai_image"):
-        lines.append(AI_IMAGE_LABEL)
     handle = _normalize_handle(channel_handle)
     if handle:
         if lines:
@@ -261,6 +259,12 @@ def _hashtag_line(item: Mapping[str, Any], title: str, body: str) -> str:
     if not topics:
         return DEFAULT_HASHTAG
     return " ".join(topic.hashtag for topic in topics)
+
+
+def topic_keys(item: Mapping[str, Any]) -> list[str]:
+    """Matched topic keys for an item (used by hashtags and image scene fallback)."""
+    title, body = _title_body(item)
+    return [rule.key for rule in _matched_topics(item, title, body)]
 
 
 def _title_body(item: Mapping[str, Any]) -> tuple[str, str]:
@@ -329,7 +333,12 @@ def format_post(
     del sources  # accepted for call-site compatibility; never rendered publicly
     title, body = _title_body(item)
     hashtags = _hashtag_line(item, title, body)
-    has_photo = bool(item.get("image_bytes"))
+    # Public posts only ever attach generated illustrations, never feed/og photos.
+    has_photo = (
+        bool(item.get("image_bytes"))
+        and bool(item.get("ai_image"))
+        and item.get("image_source") == "generated"
+    )
 
     footers = footer_plain(item, channel_handle=channel_handle)
     plain = _assemble_plain(title, body, hashtags, footers)

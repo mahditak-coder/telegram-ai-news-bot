@@ -128,26 +128,31 @@ maintenance:
 
 # ---------------------------------------------------------------------------
 # Image settings
+# Public posts use ONLY generated editorial illustrations (no feed/og photos,
+# because source images often carry brand logos). If generation is disabled or
+# fails, the post is sent without a photo.
 # ---------------------------------------------------------------------------
 images:
-  enabled: true                    # download original feed image if present
+  # Legacy source-image toggles. Kept for config compatibility; the public
+  # publish path ignores feed images and og:image.
+  enabled: false
   download_timeout_seconds: 20
   max_bytes: 5000000
   og_image:
-    # For important items without any feed image, fetch the article page and use og:image.
-    enabled: true
+    enabled: false
     min_score: 7.0
     timeout_seconds: 10
-    max_bytes: 300000              # only the first ~300 KB of HTML is read; full text is never stored
+    max_bytes: 300000
   generated:
-    # AI image generation is DISABLED while no key is configured.
-    enabled: false
+    # OpenAI-compatible POST {base_url}/images/generations.
+    # Stays safely inactive until IMAGE_API_BASE_URL, IMAGE_API_KEY and
+    # IMAGE_API_MODEL are set in .env.
+    enabled: true
     base_url_env: IMAGE_API_BASE_URL
     api_key_env: IMAGE_API_KEY
     model_env: IMAGE_API_MODEL
-    size: "1024x1024"
+    size: "1280x720"               # 16:9; adjust to a size your provider supports
     timeout_seconds: 120
-    label: "🤖 تصویر ساخته‌شده با هوش مصنوعی"
 
 # ---------------------------------------------------------------------------
 # Sources — single source of truth (config.yaml). DB `sources` is a runtime

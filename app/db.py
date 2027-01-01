@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Iterator, Sequence
 from urllib.parse import quote
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (
@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS items (
     image_bytes BLOB,
     image_mime TEXT,
     image_source TEXT,
+    image_prompt TEXT,
     ai_image INTEGER NOT NULL DEFAULT 0,
     reject_reason TEXT,
     review_chat_id INTEGER,
@@ -196,10 +197,16 @@ def _migrate_to_v4(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_items_next_attempt ON items(next_attempt_at)")
 
 
+def _migrate_to_v5(conn: sqlite3.Connection) -> None:
+    """Store the internal image-generation prompt for diagnostics (additive only)."""
+    _add_column_if_missing(conn, "items", "image_prompt", "TEXT")
+
+
 MIGRATIONS = {
     2: _migrate_to_v2,
     3: _migrate_to_v3,
     4: _migrate_to_v4,
+    5: _migrate_to_v5,
 }
 
 

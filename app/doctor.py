@@ -226,11 +226,21 @@ async def run_doctor(
 
     # ---------------- image generation ----------------
     if settings.image_gen.enabled:
-        results.append(CheckResult(key="imagegen", title="سرویس ساخت عکس", ok=True, critical=False,
-                                   detail=f"فعال با مدل {settings.image_gen.model}"))
+        results.append(CheckResult(
+            key="imagegen", title="سرویس ساخت عکس", ok=True, critical=False,
+            detail=(
+                f"فعال با مدل {settings.image_gen.model} | اندازهٔ {settings.image_gen.size} | "
+                "فقط عکس ساخته‌شدهٔ ۱۶:۹ برای پست‌های عمومی"
+            ),
+        ))
     else:
-        results.append(CheckResult(key="imagegen", title="سرویس ساخت عکس", ok=True, critical=False, skipped=True,
-                                   detail=f"غیرفعال ({settings.image_gen.disabled_reason or 'کلید تنظیم نشده'})؛ خبر بی‌عکس بدون عکس می‌رود"))
+        results.append(CheckResult(
+            key="imagegen", title="سرویس ساخت عکس", ok=True, critical=False, skipped=True,
+            detail=(
+                f"غیرفعال ({settings.image_gen.disabled_reason or 'کلید تنظیم نشده'})؛ "
+                "پست‌ها بدون عکس منتشر می‌شوند"
+            ),
+        ))
 
     # ---------------- feeds ----------------
     own_client = False

@@ -91,14 +91,25 @@ def test_review_keyboard_has_clean_short_labels_in_required_rows():
     ]
 
 
-def test_public_post_omits_source_credits_for_all_image_modes_but_review_card_keeps_them():
-    item = make_card_item(image_bytes=b"fake-image", image_source="og")
+def test_public_post_omits_source_credits_for_generated_photos_and_review_card_keeps_them():
+    item = make_card_item(
+        image_bytes=b"fake-image", image_source="generated", ai_image=True,
+    )
     d = format_post(item, SOURCES)
     assert d.mode == "photo"
     assert "📌 منبع" not in d.plain and "📷 عکس" not in d.plain
+    assert "تصویر ساخته‌شده با هوش مصنوعی" not in d.plain
     assert "TechCrunch" not in d.plain and "The Verge" not in d.plain
     assert "TechCrunch" not in d.html and "The Verge" not in d.html
     assert "📡 @DigiVerc" in d.plain
+
+
+def test_source_and_og_images_are_not_rendered_as_public_photos():
+    for source in ("original", "og"):
+        item = make_card_item(image_bytes=b"fake-image", image_source=source, ai_image=False)
+        d = format_post(item, SOURCES)
+        assert d.mode == "text" and d.has_photo is False
+        assert "📌 منبع" not in d.plain and "TechCrunch" not in d.plain
 
 
 def test_public_post_and_review_card_share_identical_title_body_and_paragraphs():
@@ -136,16 +147,17 @@ def test_public_post_and_review_card_share_identical_title_body_and_paragraphs()
     assert "TechCrunch" not in d.plain and "🏷 منبع" not in d.plain
     assert "OpenAI" in d.plain and "OpenAI" in card and "۲۰" in d.plain and "۲۰" in card
 
-    item_orig = make_card_item(image_bytes=b"fake-image", image_source="original")
+    item_orig = make_card_item(image_bytes=b"fake-image", image_source="original", ai_image=False)
     orig_post = format_post(item_orig, SOURCES)
-    assert orig_post.mode == "photo"
+    assert orig_post.mode == "text" and orig_post.has_photo is False
     assert "📷 عکس" not in orig_post.plain and "TechCrunch" not in orig_post.plain
 
     item_ai = make_card_item(image_bytes=b"fake-image", image_source="generated", ai_image=True)
     ai_post = format_post(item_ai, SOURCES)
+    assert ai_post.mode == "photo"
     assert "📷 عکس" not in ai_post.plain
     assert "TechCrunch" not in ai_post.plain
-    assert "🤖 تصویر ساخته‌شده با هوش مصنوعی" in ai_post.plain
+    assert "تصویر ساخته‌شده با هوش مصنوعی" not in ai_post.plain
 
     # Admin review card intentionally keeps source names for editorial review.
     card = format_card(item, SOURCES)

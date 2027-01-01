@@ -228,9 +228,8 @@ class ImageGenConfig:
     base_url: str = ""
     api_key: str = field(default="", repr=False)
     model: str = ""
-    size: str = "1024x1024"
+    size: str = "1280x720"
     timeout_seconds: float = 120.0
-    label: str = "🤖 تصویر ساخته‌شده با هوش مصنوعی"
     disabled_reason: str = ""
 
 
@@ -656,9 +655,8 @@ def load_settings(
         base_url=gen_base.rstrip("/"),
         api_key=gen_key,
         model=gen_model,
-        size=str(gen_raw.get("size", "1024x1024")),
+        size=str(gen_raw.get("size", "1280x720")),
         timeout_seconds=_safe_float(gen_raw.get("timeout_seconds", 120), 120.0, 1.0, 600.0),
-        label=str(gen_raw.get("label", "🤖 تصویر ساخته‌شده با هوش مصنوعی")),
         disabled_reason=gen_reason,
     )
 

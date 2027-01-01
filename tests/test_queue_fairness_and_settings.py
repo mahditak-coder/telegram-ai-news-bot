@@ -171,9 +171,38 @@ def test_load_settings_clamps_untrusted_tuning_and_normalizes_bad_values(tmp_pat
     # Missing image-service credentials force the optional generator off safely.
     assert s.image_gen.enabled is False
     assert s.image_gen.disabled_reason
+    assert s.image_gen.size == "1280x720"
+    assert not hasattr(s.image_gen, "label")
 
     # Clamped settings are accepted by validate(); the scheduler never sees bad numbers.
     s.validate()
+
+
+def test_image_generation_config_loads_16_9_and_hides_api_key(tmp_path):
+    data = _base_config()
+    data["images"]["generated"] = {
+        "enabled": True,
+        "base_url_env": "IMAGE_API_BASE_URL",
+        "api_key_env": "IMAGE_API_KEY",
+        "model_env": "IMAGE_API_MODEL",
+        "size": "1280x720",
+        "timeout_seconds": 120,
+    }
+    cfg = _write_config(tmp_path, data)
+    env = {
+        **_env(),
+        "IMAGE_API_BASE_URL": "https://images.test/v1",
+        "IMAGE_API_KEY": "img-super-secret-key-123456",
+        "IMAGE_API_MODEL": "img-model",
+    }
+    s = load_settings(base_dir=tmp_path, config_file=cfg, env=env)
+    s.validate()
+    assert s.image_gen.enabled is True
+    assert s.image_gen.base_url == "https://images.test/v1"
+    assert s.image_gen.model == "img-model"
+    assert s.image_gen.size == "1280x720"
+    assert "img-super-secret-key-123456" not in repr(s)
+    assert "img-super-secret-key-123456" in s.secrets()
 
 
 def test_invalid_timezone_rejected_and_malformed_daily_report_time_blocked_by_validate(tmp_path):
@@ -227,6 +256,12 @@ def test_validate_rejects_out_of_range_and_malformed_settings(settings):
         {
             "image_gen": ImageGenConfig(
                 enabled=True, base_url="ftp://images.test/v1", api_key="img-key-123456", model="m"
+            )
+        },
+        {
+            "image_gen": ImageGenConfig(
+                enabled=True, base_url="https://images.test/v1",
+                api_key="img-key-123456", model="m", size="square",
             )
         },
         {"daily_report_time": "25:00"},

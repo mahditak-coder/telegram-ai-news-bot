@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import base64
 import dataclasses
+import json
+import logging
 import os
 import sqlite3
+import struct
 import subprocess
 import tarfile
 
@@ -11,7 +15,21 @@ import pytest
 
 from app.config import SourceConfig, load_settings
 from app.health import ping_healthcheck
-from app.images import extract_og_image, fetch_og_image, prepare_image
+from app.image_preview import run_preview
+from app.images import (
+    IMAGE_SAFETY_SUFFIX,
+    IMAGE_STYLE_PREFIX,
+    extract_og_image,
+    fetch_og_image,
+    generate_image,
+    image_dimensions,
+    is_sensitive_item,
+    prepare_image,
+    validate_generated_image,
+    validate_scene_payload,
+    write_image_prompt,
+)
+from app.llm import AllModelsFailed, LLMResult, LLMTarget
 from app.repository import Status
 from app.sources import FeedError, ImageError, download_image, fetch_feed
 from app.timeutil import now_ts
@@ -97,56 +115,418 @@ def test_extract_og_image_handles_relative_and_rejects_non_http():
 
 class FakeImageRepo:
     def __init__(self) -> None:
-        self.calls: list[tuple] = []
+        self.calls: list[dict] = []
 
-    def set_image(self, item_id, *, data, mime, source, ai=False, now=None):
-        self.calls.append((item_id, data, mime, source, ai))
+    def set_image(self, item_id, *, data, mime, source, ai=False, prompt=None, now=None):
+        self.calls.append({
+            "item_id": item_id, "data": data, "mime": mime,
+            "source": source, "ai": ai, "prompt": prompt, "now": now,
+        })
+
+
+class FakeSceneLLM:
+    def __init__(self, payload=None, *, error: BaseException | None = None) -> None:
+        self.payload = payload
+        self.error = error
+        self.calls: list[dict] = []
+
+    async def generate_json(self, messages, *, purpose="", validator=None, max_tokens=None, context=""):
+        self.calls.append({
+            "messages": messages, "purpose": purpose, "max_tokens": max_tokens,
+            "context": context,
+        })
+        if self.error is not None:
+            raise self.error
+        parsed = validator(self.payload) if validator else self.payload
+        target = LLMTarget(
+            provider_id="fake", model="fake-model",
+            base_url="https://fake.test/v1", api_key="x",
+        )
+        return parsed, LLMResult(
+            text=json.dumps(self.payload), provider_id="fake", model="fake-model", target=target,
+        )
+
+
+def _png(width: int = 1280, height: int = 720) -> bytes:
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + struct.pack(">I", len(ihdr)) + b"IHDR" + ihdr + b"\x00\x00\x00\x00"
+        + b"\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+
+
+def _jpeg(width: int = 1280, height: int = 720) -> bytes:
+    app0 = b"\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+    sof0 = (
+        b"\xff\xc0\x00\x11\x08"
+        + struct.pack(">HH", height, width)
+        + b"\x03\x01\x11\x00\x02\x11\x01\x03\x11\x01"
+    )
+    return b"\xff\xd8" + app0 + sof0 + b"\xff\xd9"
+
+
+def _generated_settings(settings, **overrides):
+    image_gen = dataclasses.replace(
+        settings.image_gen,
+        enabled=True,
+        base_url="https://images.test/v1",
+        api_key="img-secret-key-123456",
+        model="img-model",
+        size="1280x720",
+        disabled_reason="",
+    )
+    return dataclasses.replace(settings, image_gen=image_gen, **overrides)
+
+
+def _image_response(png: bytes) -> httpx.Response:
+    return httpx.Response(200, json={"data": [{"b64_json": base64.b64encode(png).decode()}]})
 
 
 @pytest.mark.asyncio
-async def test_og_image_fallback_only_for_important_items_and_never_stores_page_text(settings):
-    seen_urls: list[str] = []
-    jpeg = b"\xff\xd8\xff\xe0" + b"fake-jpeg-data" * 4
+async def test_prepare_image_never_downloads_feed_or_og_and_clears_legacy_images(settings):
+    requested: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        seen_urls.append(str(request.url))
-        if str(request.url) == "https://news.test/article":
-            return httpx.Response(
-                200,
-                text=(
-                    "<html><head>"
-                    '<meta property="og:image" content="/cover.jpg">'
-                    "</head><body>SECRET FULL PAGE TEXT</body></html>"
-                ),
-                headers={"content-type": "text/html"},
-            )
-        if str(request.url) == "https://news.test/cover.jpg":
-            return httpx.Response(200, content=jpeg, headers={"content-type": "image/jpeg"})
-        return httpx.Response(404)
+        requested.append(str(request.url))
+        return httpx.Response(200, content=_png())
 
-    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    test_settings = dataclasses.replace(
-        settings, images_enabled=True, image_og_enabled=True, image_og_min_score=7.0,
-        image_og_timeout_seconds=2.0, image_max_bytes=1000,
+    item = {
+        "id": 1,
+        "url": "https://news.test/article",
+        "score": 9.0,
+        "urgent": True,
+        "image_url": "https://news.test/pic.jpg",
+        "image_bytes": _jpeg(),
+        "image_mime": "image/jpeg",
+        "image_source": "original",
+        "ai_image": 0,
+        "title_fa": "خبر مهم",
+    }
+    repo = FakeImageRepo()
+    disabled = dataclasses.replace(
+        settings, images_enabled=True, image_og_enabled=True,
+        image_gen=dataclasses.replace(settings.image_gen, enabled=False, disabled_reason="off"),
     )
-    try:
-        important = {"id": 1, "url": "https://news.test/article", "score": 8.0, "urgent": False,
-                     "image_url": None, "image_bytes": None, "title_fa": "خبر مهم"}
-        repo1 = FakeImageRepo()
-        source = await prepare_image(repo1, test_settings, important, client)
-        assert source == "og"
-        assert repo1.calls == [(1, jpeg, "image/jpeg", "og", False)]
-        assert all(b"SECRET FULL PAGE TEXT" not in call[1] for call in repo1.calls)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        assert await prepare_image(repo, disabled, item, client) is None
 
-        seen_urls.clear()
-        unimportant = {"id": 2, "url": "https://news.test/article", "score": 5.0, "urgent": False,
-                       "image_url": None, "image_bytes": None, "title_fa": "خبر کم‌اهمیت"}
-        repo2 = FakeImageRepo()
-        assert await prepare_image(repo2, test_settings, unimportant, client) is None
-        assert seen_urls == []  # no page fetch for unimportant items
-        assert repo2.calls == []
-    finally:
-        await client.aclose()
+    assert requested == []  # no feed image and no article/og fetch
+    assert len(repo.calls) == 1
+    call = repo.calls[0]
+    assert call["item_id"] == 1
+    assert call["data"] is None and call["mime"] is None and call["source"] is None
+    assert call["ai"] is False and call["prompt"] is None
+
+    # A row with no legacy image does not touch the DB when generation is disabled.
+    repo2 = FakeImageRepo()
+    fresh = {**item, "image_bytes": None, "image_mime": None, "image_source": None}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        assert await prepare_image(repo2, disabled, fresh, client) is None
+    assert repo2.calls == [] and requested == []
+
+
+@pytest.mark.asyncio
+async def test_prepare_image_generates_16_9_image_and_persists_prompt(settings):
+    png = _png(1280, 720)
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        payload = json.loads(request.content)
+        assert str(request.url) == "https://images.test/v1/images/generations"
+        assert request.headers["authorization"] == "Bearer img-secret-key-123456"
+        assert payload["model"] == "img-model"
+        assert payload["size"] == "1280x720"
+        assert payload["n"] == 1
+        assert "Wide 16:9" in payload["prompt"]
+        assert "no text" in payload["prompt"].lower()
+        assert "OpenAI" not in payload["prompt"]
+        return _image_response(png)
+
+    item = {
+        "id": 2,
+        "url": "https://news.test/article",
+        "image_url": "https://news.test/pic.jpg",  # must never be fetched
+        "score": 9.0,
+        "urgent": False,
+        "image_bytes": None,
+        "title_fa": "رباتک تازه‌ای برای خانه معرفی شد",
+        "body_fa": "این ربات می‌تواند کارهای ساده را انجام دهد.",
+        "category": "world",
+    }
+    llm = FakeSceneLLM({"skip": False, "scene": "A glowing abstract robotic arm and translucent glass cubes"})
+    repo = FakeImageRepo()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await prepare_image(
+            repo, _generated_settings(settings), item, client, llm=llm,
+        )
+
+    assert result == "generated"
+    assert len(requests) == 1  # only the generation POST; no feed/og request
+    assert llm.calls and llm.calls[0]["purpose"] == "image_prompt"
+    assert len(repo.calls) == 1
+    call = repo.calls[0]
+    assert call["item_id"] == 2 and call["data"] == png
+    assert call["mime"] == "image/png" and call["source"] == "generated"
+    assert call["ai"] is True
+    assert "A glowing abstract robotic arm" in call["prompt"]
+    assert IMAGE_STYLE_PREFIX in call["prompt"]
+    assert IMAGE_SAFETY_SUFFIX in call["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_prepare_image_reuses_persisted_generated_image_without_regenerating(settings):
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return _image_response(_png())
+
+    item = {
+        "id": 3,
+        "image_bytes": _png(),
+        "image_mime": "image/png",
+        "image_source": "generated",
+        "ai_image": 1,
+        "title_fa": "خبر تکراری برای تست",
+    }
+    repo = FakeImageRepo()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await prepare_image(repo, _generated_settings(settings), item, client)
+
+    assert result == "generated"
+    assert requests == [] and repo.calls == []
+
+
+@pytest.mark.asyncio
+async def test_prepare_image_failure_logs_and_returns_none_without_source_fallback(settings, caplog):
+    png = _png(1280, 720)
+    item = {
+        "id": 4,
+        "url": "https://news.test/article",
+        "image_url": "https://news.test/pic.jpg",
+        "image_bytes": None,
+        "title_fa": "خبر آزمایشی",
+        "body_fa": "متن آزمایشی",
+    }
+
+    # API failure -> warning logged, text-only result, no DB image write.
+    def failing_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text="boom")
+
+    repo = FakeImageRepo()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(failing_handler)) as client:
+        with caplog.at_level(logging.WARNING):
+            result = await prepare_image(
+                repo, _generated_settings(settings), item, client, llm=None,
+            )
+    assert result is None and repo.calls == []
+    assert "generated image failed" in caplog.text and "HTTP 500" in caplog.text
+
+    # Square/low-quality output is rejected and logged; still no source fallback.
+    def square_handler(request: httpx.Request) -> httpx.Response:
+        return _image_response(_png(1024, 1024))
+
+    caplog.clear()
+    repo2 = FakeImageRepo()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(square_handler)) as client:
+        with caplog.at_level(logging.WARNING):
+            result2 = await prepare_image(
+                repo2, _generated_settings(settings), item, client, llm=None,
+            )
+    assert result2 is None and repo2.calls == []
+    assert "generated image failed" in caplog.text
+    assert "landscape" in caplog.text or "aspect ratio" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_generate_image_url_response_and_response_format_retry(monkeypatch, settings):
+    gen = _generated_settings(settings).image_gen
+    payloads: list[dict] = []
+    png = _png(1280, 720)
+
+    async def fake_download(client, url, *, timeout=30.0, max_bytes=5_000_000):
+        assert url == "https://cdn.images.test/out.png"
+        assert timeout == gen.timeout_seconds
+        return png, "image/png"
+
+    monkeypatch.setattr("app.images.download_image", fake_download)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        payloads.append(payload)
+        if "response_format" in payload:
+            return httpx.Response(400, json={"error": {"message": "response_format unsupported"}})
+        return httpx.Response(200, json={"data": [{"url": "https://cdn.images.test/out.png"}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        data, mime = await generate_image(gen, "A safe scene", client=client)
+    assert data == png and mime == "image/png"
+    assert len(payloads) == 2
+    assert payloads[0]["response_format"] == "b64_json"
+    assert "response_format" not in payloads[1]
+    assert payloads[0]["size"] == "1280x720" and payloads[0]["n"] == 1
+
+
+def test_validate_generated_image_checks_mime_size_dimensions_and_aspect_ratio():
+    assert image_dimensions(_png(1280, 720), "image/png") == (1280, 720)
+    assert image_dimensions(_jpeg(1280, 720), "image/jpeg") == (1280, 720)
+    assert image_dimensions(_jpeg(1280, 720), "image/png") is None
+
+    assert validate_generated_image(
+        _png(1280, 720), "image/png", max_bytes=5_000_000, size="1280x720"
+    ) == (1280, 720)
+    assert validate_generated_image(
+        _jpeg(1280, 720), "image/jpeg", max_bytes=5_000_000, size="1280x720"
+    ) == (1280, 720)
+
+    with pytest.raises(ImageError, match="landscape"):
+        validate_generated_image(_png(1024, 1024), "image/png", max_bytes=5_000_000, size="1280x720")
+    with pytest.raises(ImageError, match="small"):
+        validate_generated_image(_png(320, 180), "image/png", max_bytes=5_000_000, size="1280x720")
+    with pytest.raises(ImageError, match="aspect ratio"):
+        validate_generated_image(_png(1280, 960), "image/png", max_bytes=5_000_000, size="1280x720")
+    with pytest.raises(ImageError, match="too large"):
+        validate_generated_image(_png(1280, 720), "image/png", max_bytes=10, size="1280x720")
+    with pytest.raises(ImageError, match="format"):
+        validate_generated_image(b"GIF89a" + b"0" * 40, "image/gif", max_bytes=5_000_000, size="1280x720")
+    with pytest.raises(ImageError, match="empty"):
+        validate_generated_image(b"", "image/png", max_bytes=5_000_000, size="1280x720")
+
+
+def test_scene_prompt_validation_rules_and_deterministic_fallback():
+    assert validate_scene_payload({"skip": True, "scene": ""}) == {"skip": True, "scene": ""}
+    clean = "Glowing abstract neural network wrapped around translucent glass cubes"
+    assert validate_scene_payload({"skip": False, "scene": clean}) == {"skip": False, "scene": clean}
+    assert validate_scene_payload({"scene": clean}) == {"skip": False, "scene": clean}
+
+    invalid_payloads = [
+        None,
+        [],
+        {"skip": "no", "scene": clean},
+        {"skip": False, "scene": ""},
+        {"skip": False, "scene": "OpenAI logo on a glowing chip"},
+        {"skip": False, "scene": "Three 3D cubes in blue light"},
+        {"skip": False, "scene": "A red flag over a city"},
+        {"skip": False, "scene": "شبکه عصبی درخشان"},
+        {"skip": False, "scene": "https://example.com/image"},
+        {"skip": False, "scene": "tiny"},
+        {"skip": False, "scene": " ".join(["cube"] * 50)},
+    ]
+    for payload in invalid_payloads:
+        with pytest.raises(ValueError):
+            validate_scene_payload(payload)
+
+    assert validate_scene_payload({"skip": False, "scene": clean})
+    # Safety suffix covers the required negative rules.
+    for term in (
+        "no text", "no letters", "no numbers", "no logos", "no brand names",
+        "no watermarks", "no UI", "no screenshots", "no real faces",
+        "no celebrities", "no politicians", "no flags", "no copyrighted or IP characters",
+        "no graphic violence", "no children", "no sexual content", "no discriminatory imagery",
+    ):
+        assert term in IMAGE_SAFETY_SUFFIX
+    assert "16:9" in IMAGE_STYLE_PREFIX
+
+
+@pytest.mark.asyncio
+async def test_write_image_prompt_llm_skip_and_sensitive_fallback_and_llm_fallback():
+    item = {
+        "id": 1,
+        "title_fa": "اوپن‌ای‌آی مدل تازه‌ای معرفی کرد",
+        "body_fa": "این مدل سریع‌تر از قبل است.",
+        "category": "world",
+    }
+    fallback = await write_image_prompt(None, item)
+    assert fallback.source == "fallback" and fallback.prompt
+    assert "OpenAI" not in fallback.prompt
+    assert IMAGE_STYLE_PREFIX in fallback.prompt and IMAGE_SAFETY_SUFFIX in fallback.prompt
+
+    skipped = await write_image_prompt(
+        FakeSceneLLM({"skip": True, "scene": ""}), item,
+    )
+    assert skipped.prompt is None and skipped.source == "skipped"
+
+    # Invalid LLM output is rejected by the validator and falls back safely.
+    invalid_llm = FakeSceneLLM({"skip": False, "scene": "OpenAI logo in a screenshot"})
+    fallback_invalid = await write_image_prompt(invalid_llm, item)
+    assert fallback_invalid.source == "fallback" and fallback_invalid.prompt
+
+    failed_llm = FakeSceneLLM(error=AllModelsFailed("down", ["fake: 503"]))
+    safe_item = await write_image_prompt(failed_llm, item)
+    assert safe_item.source == "fallback" and safe_item.prompt
+
+    sensitive = {
+        "id": 2,
+        "title_fa": "زلزله‌ای تازه در منطقه رخ داد",
+        "body_fa": "گزارش‌ها از کشته شدن چند نفر خبر می‌دهد.",
+        "category": "world",
+    }
+    skipped_sensitive = await write_image_prompt(failed_llm, sensitive)
+    assert skipped_sensitive.prompt is None and skipped_sensitive.source == "skipped"
+    assert is_sensitive_item(sensitive) is True
+    assert is_sensitive_item({"title_fa": "حمله سایبری به یک شرکت"}) is False
+    assert is_sensitive_item({"title_fa": "حملهٔ سایبری به یک شرکت"}) is False
+    assert is_sensitive_item({"title_fa": "فوتون‌ها در آزمایش تازه رصد شدند"}) is False
+    assert is_sensitive_item({"title_fa": "جنگ و درگیری تازه"}) is True
+    assert is_sensitive_item({"title_fa": "درگذشت یک چهرهٔ علمی"}) is True
+
+
+@pytest.mark.asyncio
+async def test_image_preview_cli_prompt_only_generate_and_skip(tmp_path, settings):
+    png = _png(1280, 720)
+    item = {
+        "id": 0,
+        "title": "رباتک تازه‌ای معرفی شد",
+        "summary": "این ربات کارهای ساده را انجام می‌دهد.",
+        "category": "world",
+    }
+    llm = FakeSceneLLM({"skip": False, "scene": "A glowing abstract robotic arm beside glass cubes"})
+
+    # Prompt-only never calls the image service and never needs --out.
+    code, message = await run_preview(
+        _generated_settings(settings), item, prompt_only=True, llm=llm,
+    )
+    assert code == 0
+    assert "scene_source=llm" in message
+    assert IMAGE_STYLE_PREFIX in message and IMAGE_SAFETY_SUFFIX in message
+
+    # Generation writes the validated preview file and never touches the DB.
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://images.test/v1/images/generations"
+        return _image_response(png)
+
+    out = tmp_path / "preview.png"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        code, message = await run_preview(
+            _generated_settings(settings), item, out_path=str(out), llm=llm, client=client,
+        )
+    assert code == 0 and out.read_bytes() == png
+    assert "dims=1280x720" in message and "scene_source=llm" in message
+
+    # Without image credentials the preview refuses to generate.
+    disabled = dataclasses.replace(
+        settings,
+        image_gen=dataclasses.replace(settings.image_gen, enabled=False, disabled_reason="off"),
+    )
+    code, message = await run_preview(
+        disabled, item, out_path=str(tmp_path / "nope.png"), llm=llm,
+    )
+    assert code == 2 and "disabled" in message
+
+    # Sensitive stories are skipped instead of producing an unsafe image.
+    sensitive = {
+        "id": 0,
+        "title_fa": "زلزله‌ای تازه در منطقه رخ داد",
+        "body_fa": "گزارش‌ها از کشته شدن چند نفر خبر می‌دهد.",
+    }
+    failed_llm = FakeSceneLLM(error=AllModelsFailed("down", ["fake: 503"]))
+    code, message = await run_preview(
+        _generated_settings(settings), sensitive, out_path=str(tmp_path / "skip.png"),
+        llm=failed_llm,
+    )
+    assert code == 3 and "skipped" in message
 
 
 @pytest.mark.asyncio
@@ -364,6 +744,7 @@ def test_database_migrates_v1_schema_preserving_rows(tmp_path):
         "    review_next_attempt_at INTEGER,\n",
         "    review_attempts INTEGER NOT NULL DEFAULT 0,\n",
         "    next_attempt_at INTEGER,\n",
+        "    image_prompt TEXT,\n",
         "    source_type TEXT NOT NULL DEFAULT 'media',\n",
         "    source_priority INTEGER NOT NULL DEFAULT 2,\n",
         "    editorial_priority INTEGER NOT NULL DEFAULT 2,\n",
@@ -401,11 +782,11 @@ def test_database_migrates_v1_schema_preserving_rows(tmp_path):
     conn.close()
     db = Database(db_file)
     try:
-        assert int(db.query_one("PRAGMA user_version")[0]) == 4
+        assert int(db.query_one("PRAGMA user_version")[0]) == 5
         item_cols = {str(r[1]) for r in db.query_all("PRAGMA table_info(items)")}
         assert {
             "review_sending_at", "review_next_attempt_at", "review_attempts",
-            "source_type", "source_priority", "next_attempt_at",
+            "source_type", "source_priority", "next_attempt_at", "image_prompt",
         } <= item_cols
         item_indexes = {str(r[1]) for r in db.query_all("PRAGMA index_list(items)")}
         assert "idx_items_next_attempt" in item_indexes

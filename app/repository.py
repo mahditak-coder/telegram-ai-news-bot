@@ -1026,11 +1026,12 @@ class Repository:
 
     def set_image(
         self, item_id: int, *, data: bytes | None, mime: str | None, source: str | None,
-        ai: bool = False, now: int | None = None,
+        ai: bool = False, prompt: str | None = None, now: int | None = None,
     ) -> None:
         self.db.execute(
-            "UPDATE items SET image_bytes=?, image_mime=?, image_source=?, ai_image=?, updated_at=? WHERE id=?",
-            (data, mime, source, int(ai), now or now_ts(), item_id),
+            "UPDATE items SET image_bytes=?, image_mime=?, image_source=?, image_prompt=?, "
+            "ai_image=?, updated_at=? WHERE id=?",
+            (data, mime, source, prompt, int(ai), now or now_ts(), item_id),
         )
 
     def record_attempt_failure(

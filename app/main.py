@@ -119,7 +119,7 @@ async def run_bot(settings: Settings | None = None) -> None:
         follow_redirects=True,
     )
     bot = Bot(token=settings.bot_token, default=DefaultBotProperties(parse_mode=None))
-    publisher = Publisher(repo, settings, bot=bot, client=http)
+    publisher = Publisher(repo, settings, bot=bot, client=http, llm=llm)
     collector = Collector(repo, settings, http)
     source_manager = SourceManager.from_settings(settings, repo=repo)
 
