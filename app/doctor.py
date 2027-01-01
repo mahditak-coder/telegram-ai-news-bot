@@ -242,6 +242,31 @@ async def run_doctor(
             ),
         ))
 
+    # ---------------- automatic editorial reviewer ----------------
+    if settings.auto_publish_enabled:
+        paused_note = ""
+        if repo is not None:
+            try:
+                if repo.is_paused():
+                    paused_note = " | ربات متوقف است (با /resume ادامه دهید)"
+            except Exception:  # noqa: BLE001 - diagnostics must not fail here
+                paused_note = ""
+        results.append(CheckResult(
+            key="auto_publish", title="ناظر خودکار تحریریه", ok=True, critical=False,
+            detail=(
+                f"فعال | هر {settings.auto_publish_interval_minutes} دقیقه | "
+                f"حداکثر {settings.auto_publish_max_per_cycle} کارت در هر چرخه | بدون سقف روزانه | "
+                "فقط ویرایش جزئی و بررسی تکراری؛ موارد نامطمئن/خطا برای ادمین می‌ماند"
+                + paused_note
+            ),
+        ))
+    else:
+        results.append(CheckResult(
+            key="auto_publish", title="ناظر خودکار تحریریه", ok=True, critical=False,
+            skipped=True,
+            detail="غیرفعال (auto_publish.enabled=false)؛ تأیید و انتشار فقط با ادمین انجام می‌شود",
+        ))
+
     # ---------------- feeds ----------------
     own_client = False
     if client is None:

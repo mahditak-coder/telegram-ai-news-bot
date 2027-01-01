@@ -427,7 +427,7 @@ def test_readonly_database_guards_and_no_filesystem_side_effects(tmp_path):
     ro = Database(path, readonly=True)
     try:
         assert ro.query_one("SELECT value FROM settings WHERE key='k'")["value"] == "v"
-        assert int(ro.query_one("PRAGMA user_version")[0]) == 5
+        assert int(ro.query_one("PRAGMA user_version")[0]) == 6
         with pytest.raises(sqlite3.OperationalError, match="read-only"):
             ro.migrate()
         with pytest.raises(sqlite3.OperationalError, match="readonly"):

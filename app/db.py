@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Iterator, Sequence
 from urllib.parse import quote
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (
@@ -77,6 +77,12 @@ CREATE TABLE IF NOT EXISTS items (
     image_source TEXT,
     image_prompt TEXT,
     ai_image INTEGER NOT NULL DEFAULT 0,
+    auto_review_version INTEGER,
+    auto_review_verdict TEXT,
+    auto_review_reason TEXT,
+    auto_review_attempts INTEGER NOT NULL DEFAULT 0,
+    auto_review_next_at INTEGER,
+    auto_review_at INTEGER,
     reject_reason TEXT,
     review_chat_id INTEGER,
     review_message_id INTEGER,
@@ -202,11 +208,22 @@ def _migrate_to_v5(conn: sqlite3.Connection) -> None:
     _add_column_if_missing(conn, "items", "image_prompt", "TEXT")
 
 
+def _migrate_to_v6(conn: sqlite3.Connection) -> None:
+    """Persist automatic editorial-review decisions per item version (additive only)."""
+    _add_column_if_missing(conn, "items", "auto_review_version", "INTEGER")
+    _add_column_if_missing(conn, "items", "auto_review_verdict", "TEXT")
+    _add_column_if_missing(conn, "items", "auto_review_reason", "TEXT")
+    _add_column_if_missing(conn, "items", "auto_review_attempts", "INTEGER NOT NULL DEFAULT 0")
+    _add_column_if_missing(conn, "items", "auto_review_next_at", "INTEGER")
+    _add_column_if_missing(conn, "items", "auto_review_at", "INTEGER")
+
+
 MIGRATIONS = {
     2: _migrate_to_v2,
     3: _migrate_to_v3,
     4: _migrate_to_v4,
     5: _migrate_to_v5,
+    6: _migrate_to_v6,
 }
 
 

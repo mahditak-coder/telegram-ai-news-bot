@@ -745,6 +745,12 @@ def test_database_migrates_v1_schema_preserving_rows(tmp_path):
         "    review_attempts INTEGER NOT NULL DEFAULT 0,\n",
         "    next_attempt_at INTEGER,\n",
         "    image_prompt TEXT,\n",
+        "    auto_review_version INTEGER,\n",
+        "    auto_review_verdict TEXT,\n",
+        "    auto_review_reason TEXT,\n",
+        "    auto_review_attempts INTEGER NOT NULL DEFAULT 0,\n",
+        "    auto_review_next_at INTEGER,\n",
+        "    auto_review_at INTEGER,\n",
         "    source_type TEXT NOT NULL DEFAULT 'media',\n",
         "    source_priority INTEGER NOT NULL DEFAULT 2,\n",
         "    editorial_priority INTEGER NOT NULL DEFAULT 2,\n",
@@ -782,11 +788,13 @@ def test_database_migrates_v1_schema_preserving_rows(tmp_path):
     conn.close()
     db = Database(db_file)
     try:
-        assert int(db.query_one("PRAGMA user_version")[0]) == 5
+        assert int(db.query_one("PRAGMA user_version")[0]) == 6
         item_cols = {str(r[1]) for r in db.query_all("PRAGMA table_info(items)")}
         assert {
             "review_sending_at", "review_next_attempt_at", "review_attempts",
             "source_type", "source_priority", "next_attempt_at", "image_prompt",
+            "auto_review_version", "auto_review_verdict", "auto_review_reason",
+            "auto_review_attempts", "auto_review_next_at", "auto_review_at",
         } <= item_cols
         item_indexes = {str(r[1]) for r in db.query_all("PRAGMA index_list(items)")}
         assert "idx_items_next_attempt" in item_indexes

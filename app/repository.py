@@ -442,6 +442,8 @@ class Repository:
             "UPDATE items SET status=?, score=NULL, urgent=0, stale=0, reject_reason=NULL, "
             "review_chat_id=NULL, review_message_id=NULL, review_sent_at=NULL, review_sending_at=NULL, "
             "review_next_attempt_at=NULL, review_attempts=0, editing_version=NULL, "
+            "auto_review_version=NULL, auto_review_verdict=NULL, auto_review_reason=NULL, "
+            "auto_review_attempts=0, auto_review_next_at=NULL, auto_review_at=NULL, "
             "approved_at=NULL, channel_published_at=NULL, channel_message_id=NULL, attempts=0, "
             "next_attempt_at=NULL, last_error=NULL, updated_at=? WHERE id=? AND status IN ('rejected', 'failed', 'rewritten', 'pending_review')",
             (Status.FRESH.value, now, item_id),
@@ -863,6 +865,8 @@ class Repository:
             version = current_version + 1 if new_version else current_version
             conn.execute(
                 "UPDATE items SET title_fa=?, body_fa=?, version=?, status=?, editing_version=NULL, "
+                "auto_review_version=NULL, auto_review_verdict=NULL, auto_review_reason=NULL, "
+                "auto_review_attempts=0, auto_review_next_at=NULL, auto_review_at=NULL, "
                 "updated_at=?, next_attempt_at=NULL, last_error=NULL WHERE id=?",
                 (title_fa, body_fa, version, target_status, now, item_id),
             )
@@ -894,6 +898,8 @@ class Repository:
             title = new_title if new_title is not None else (row["title_fa"] or row["title"])
             conn.execute(
                 "UPDATE items SET title_fa=?, body_fa=?, version=?, status=?, editing_version=NULL, "
+                "auto_review_version=NULL, auto_review_verdict=NULL, auto_review_reason=NULL, "
+                "auto_review_attempts=0, auto_review_next_at=NULL, auto_review_at=NULL, "
                 "updated_at=?, last_error=NULL WHERE id=?",
                 (title, new_body, new_version, Status.PENDING_REVIEW.value, now, item_id),
             )
@@ -903,6 +909,40 @@ class Repository:
                 (item_id, new_version, title, new_body, now),
             )
             return True, new_version, "ok"
+
+    def apply_auto_edit(
+        self,
+        item_id: int,
+        expected_version: int,
+        new_title: str,
+        new_body: str,
+        *,
+        now: int | None = None,
+    ) -> int | None:
+        """Apply a reviewer's minor edit with optimistic locking; returns new version."""
+        now = now or now_ts()
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+            if not row:
+                return None
+            if int(row["version"]) != int(expected_version):
+                return None
+            if row["status"] != Status.PENDING_REVIEW.value:
+                return None
+            new_version = int(row["version"]) + 1
+            conn.execute(
+                "UPDATE items SET title_fa=?, body_fa=?, version=?, editing_version=NULL, "
+                "auto_review_version=NULL, auto_review_verdict=NULL, auto_review_reason=NULL, "
+                "auto_review_attempts=0, auto_review_next_at=NULL, auto_review_at=NULL, "
+                "updated_at=?, last_error=NULL WHERE id=?",
+                (new_title, new_body, new_version, now, item_id),
+            )
+            conn.execute(
+                "INSERT INTO item_versions(item_id, version, title_fa, body_fa, origin, created_at) "
+                "VALUES(?, ?, ?, ?, 'auto_edit', ?)",
+                (item_id, new_version, new_title, new_body, now),
+            )
+            return new_version
 
     def start_editing(
         self, item_id: int, version: int, chat_id: int, now: int | None = None
@@ -1079,6 +1119,126 @@ class Repository:
     # ------------------------------------------------------------------
     # review decisions
     # ------------------------------------------------------------------
+    def list_auto_review_candidates(self, *, limit: int, now: int | None = None) -> list[dict[str, Any]]:
+        """Pending review cards eligible for the periodic automatic reviewer.
+
+        Only cards already delivered to the admin chat can be updated after
+        publication/rejection. A held version is skipped until the admin changes
+        it and creates a new version; transient reviewer errors retry with backoff.
+        """
+        now = now or now_ts()
+        rows = self.db.query_all(
+            "SELECT * FROM items WHERE status = 'pending_review' "
+            "AND title_fa IS NOT NULL AND body_fa IS NOT NULL "
+            "AND review_message_id IS NOT NULL AND review_chat_id IS NOT NULL "
+            "AND (auto_review_version IS NULL OR auto_review_version != version "
+            "OR (auto_review_verdict = 'error' "
+            "AND (auto_review_next_at IS NULL OR auto_review_next_at <= ?))) "
+            "ORDER BY id ASC LIMIT ?",
+            (now, max(1, int(limit))),
+        )
+        return [dict(r) for r in rows]
+
+    def auto_review_duplicate_candidates(
+        self, exclude_id: int, *, published_limit: int = 100
+    ) -> list[dict[str, Any]]:
+        """Published and other open items used for duplicate comparison."""
+        # Only *older* open cards are duplicate candidates so a newer queued
+        # card can never cause the older card to be rejected (first-seen wins).
+        rows = self.db.query_all(
+            "SELECT id, status, title, title_fa, summary, canonical_url, "
+            "published_at, channel_published_at FROM items "
+            "WHERE id != ? AND ("
+            "(status IN ('pending_review', 'editing', 'approved', 'publishing') AND id < ?) "
+            "OR id IN (SELECT id FROM items WHERE status = 'published' "
+            "ORDER BY COALESCE(channel_published_at, published_at) DESC, id DESC LIMIT ?)) "
+            "ORDER BY CASE WHEN status = 'published' THEN 1 ELSE 0 END, id ASC",
+            (int(exclude_id), int(exclude_id), max(1, int(published_limit))),
+        )
+        return [dict(r) for r in rows]
+
+    def record_auto_review(
+        self,
+        item_id: int,
+        version: int,
+        verdict: str,
+        reason: str = "",
+        now: int | None = None,
+        *,
+        expected_statuses: Sequence[str] | None = None,
+    ) -> bool:
+        """Store the reviewer's outcome for the exact item version/status it inspected."""
+        now = now or now_ts()
+        sql = (
+            "UPDATE items SET auto_review_version=?, auto_review_verdict=?, auto_review_reason=?, "
+            "auto_review_attempts=0, auto_review_next_at=NULL, auto_review_at=?, updated_at=? "
+            "WHERE id=? AND version=?"
+        )
+        params: list[Any] = [
+            int(version), str(verdict), self._sanitize(reason, 500), now, now,
+            int(item_id), int(version),
+        ]
+        if expected_statuses is not None:
+            statuses = tuple(str(status) for status in expected_statuses)
+            if statuses:
+                sql += " AND status IN (" + ",".join("?" for _ in statuses) + ")"
+                params.extend(statuses)
+        cur = self.db.execute(sql, tuple(params))
+        return bool(cur.rowcount)
+
+    def record_auto_review_error(
+        self,
+        item_id: int,
+        version: int,
+        error: str,
+        *,
+        max_attempts: int = 3,
+        base_seconds: float = 300.0,
+        max_seconds: float = 1800.0,
+        now: int | None = None,
+    ) -> tuple[int, str]:
+        """Retry transient reviewer errors with backoff, then hold for the admin.
+
+        Returns (attempts, verdict) where verdict is 'error', 'held' or 'stale'.
+        """
+        now = now or now_ts()
+        safe_error = self._sanitize(error, 400)
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT status, version, auto_review_version, auto_review_attempts "
+                "FROM items WHERE id = ?",
+                (int(item_id),),
+            ).fetchone()
+            if not row:
+                return 0, "stale"
+            if row["status"] != Status.PENDING_REVIEW.value or int(row["version"]) != int(version):
+                return 0, "stale"
+            prev_version = row["auto_review_version"]
+            prev_attempts = (
+                int(row["auto_review_attempts"] or 0)
+                if prev_version is not None and int(prev_version) == int(version)
+                else 0
+            )
+            attempts = prev_attempts + 1
+            if attempts >= max(1, int(max_attempts)):
+                verdict = "held"
+                next_at = None
+            else:
+                verdict = "error"
+                delay = min(
+                    float(max_seconds),
+                    float(base_seconds) * (2 ** max(0, attempts - 1)),
+                )
+                next_at = now + max(1, int(delay))
+            conn.execute(
+                "UPDATE items SET auto_review_version=?, auto_review_verdict=?, auto_review_reason=?, "
+                "auto_review_attempts=?, auto_review_next_at=?, auto_review_at=?, updated_at=? "
+                "WHERE id=? AND version=? AND status='pending_review'",
+                (int(version), verdict, safe_error, attempts, next_at, now, now,
+                 int(item_id), int(version)),
+            )
+            return attempts, verdict
+
     def approve(self, item_id: int, version: int, now: int | None = None) -> bool:
         now = now or now_ts()
         with self.db.transaction() as conn:
@@ -1095,7 +1255,7 @@ class Repository:
 
     def reject_item(
         self, item_id: int, version: int | None, reason: str, *, cooldown_until: int,
-        now: int | None = None,
+        now: int | None = None, expected_status: str | None = None,
     ) -> bool:
         """Admin rejection/cancellation. Adds URL+title to seen for the cooldown window."""
         now = now or now_ts()
@@ -1104,6 +1264,8 @@ class Repository:
             if not row:
                 return False
             if version is not None and int(row["version"]) != int(version):
+                return False
+            if expected_status is not None and str(row["status"]) != expected_status:
                 return False
             if row["status"] in (Status.PUBLISHED.value, Status.PUBLISHING.value, Status.REJECTED.value):
                 return False

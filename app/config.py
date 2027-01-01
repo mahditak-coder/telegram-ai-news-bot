@@ -147,6 +147,20 @@ def _safe_int(value: Any, default: int, minimum: int, maximum: int) -> int:
     return max(minimum, min(maximum, number))
 
 
+def _safe_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("true", "1", "yes", "on"):
+            return True
+        if lowered in ("false", "0", "no", "off"):
+            return False
+    return bool(default)
+
+
 def _safe_float(value: Any, default: float, minimum: float, maximum: float) -> float:
     if isinstance(value, bool) or value is None:
         number = float(default)
@@ -318,6 +332,11 @@ class Settings:
     photo_caption_limit: int = 1024
     text_limit: int = 4096
 
+    # automatic editorial reviewer (writing/editing + duplicate check)
+    auto_publish_enabled: bool = True
+    auto_publish_interval_minutes: int = 15
+    auto_publish_max_per_cycle: int = 5
+
     # health
     daily_report_time: str = "06:00"
     feeds_ok_ratio_warn: float = 0.6
@@ -434,6 +453,10 @@ class Settings:
         _range("review.retry_max_seconds", self.review_retry_max_seconds, 1, 7200)
         if self.review_retry_max_seconds < self.review_retry_base_seconds:
             raise ConfigError("review.retry_max_seconds cannot be less than review.retry_base_seconds")
+        if not isinstance(self.auto_publish_enabled, bool):
+            raise ConfigError("auto_publish.enabled must be a boolean")
+        _int_range("auto_publish.interval_minutes", self.auto_publish_interval_minutes, 1, 1440)
+        _int_range("auto_publish.max_per_cycle", self.auto_publish_max_per_cycle, 1, 50)
         _range("llm.retry_base_seconds", self.llm_retry_base_seconds, 0.1, 300)
         _range("llm.retry_max_seconds", self.llm_retry_max_seconds, 0.1, 3600)
         if self.llm_retry_max_seconds < self.llm_retry_base_seconds:
@@ -557,6 +580,7 @@ def load_settings(
     proc = _section(raw, "processing")
     dedup = _section(raw, "dedup")
     review = _section(raw, "review")
+    auto_pub = _section(raw, "auto_publish")
     health = _section(raw, "health")
     images = _section(raw, "images")
     gen_raw = _section(images, "generated")
@@ -764,6 +788,9 @@ def load_settings(
         review_retry_max_seconds=review_retry_max,
         photo_caption_limit=_safe_int(review.get("photo_caption_limit", 1024), 1024, 1, 1024),
         text_limit=_safe_int(review.get("text_limit", 4096), 4096, 100, 4096),
+        auto_publish_enabled=_safe_bool(auto_pub.get("enabled", True), True),
+        auto_publish_interval_minutes=_safe_int(auto_pub.get("interval_minutes", 15), 15, 1, 1440),
+        auto_publish_max_per_cycle=_safe_int(auto_pub.get("max_per_cycle", 5), 5, 1, 50),
         daily_report_time=str(health.get("daily_report_time", "06:00")).strip(),
         feeds_ok_ratio_warn=_safe_float(health.get("feeds_ok_ratio_warn", 0.6), 0.6, 0.0, 1.0),
         images_enabled=bool(images.get("enabled", True)),

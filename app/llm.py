@@ -197,7 +197,7 @@ class LLMClient:
             return int(override)
         if purpose == "scoring":
             return target.scoring_max_tokens
-        if purpose == "rewrite":
+        if purpose in ("rewrite", "auto_review"):
             return target.rewrite_max_tokens
         return target.probe_max_tokens
 

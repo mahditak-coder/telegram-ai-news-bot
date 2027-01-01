@@ -118,6 +118,22 @@ review:
   photo_caption_limit: 1024
   text_limit: 4096
 
+# ---------------------------------------------------------------------------
+# Automatic editorial reviewer (writing/editing quality + duplicate check only)
+# Every interval it reviews up to max_per_cycle pending review cards:
+# - clean and non-duplicate -> auto publish
+# - minor spelling/grammar/punctuation issues -> small edit, revalidate, publish
+# - duplicate of a published/queued post -> auto reject
+# - uncertain/non-minor/factual issues, LLM errors or suspicious output -> hold
+#   the card for the admin (transient LLM errors retry 3x with backoff, then hold)
+# /pause disables this job too; there is no daily cap. Changing interval/enabled
+# requires a service restart (the interval trigger is created at startup).
+# ---------------------------------------------------------------------------
+auto_publish:
+  enabled: true
+  interval_minutes: 15
+  max_per_cycle: 5
+
 health:
   daily_report_time: "06:00"       # HH:MM in app timezone
   feeds_ok_ratio_warn: 0.6

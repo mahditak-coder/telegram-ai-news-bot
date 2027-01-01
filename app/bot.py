@@ -85,6 +85,7 @@ REJECT_REASON_LABELS_FA: dict[str, str] = {
     "duplicate": "تکراری",
     "duplicate_same_source": "تکراری هم‌منبع",
     "duplicate_merged": "ادغام با خبر دیگر",
+    "auto_duplicate": "تکراری (ناظر خودکار)",
     "unknown": "نامشخص",
 }
 
@@ -115,6 +116,7 @@ class BotContext:
     processor: Processor | None = None
     http: httpx.AsyncClient | None = None
     source_manager: SourceManager | None = None
+    auto_publisher: Any | None = None
 
 
 def _cb_ids(cb: CallbackQuery) -> tuple[int, int | None]:
@@ -325,7 +327,7 @@ def build_router(ctx: BotContext, bot: Bot) -> Router:
         nonlocal settings
         settings = new_settings
         ctx.settings = new_settings
-        for component in (ctx.collector, ctx.processor, ctx.publisher):
+        for component in (ctx.collector, ctx.processor, ctx.publisher, ctx.auto_publisher):
             if component is not None:
                 component.settings = new_settings  # type: ignore[attr-defined]
 

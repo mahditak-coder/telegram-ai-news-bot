@@ -15,6 +15,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
+from .auto_publish import AutoPublisher
 from .bot import BotContext, build_router
 from .config import Settings, load_settings
 from .db import Database
@@ -81,8 +82,11 @@ async def run_bot(settings: Settings | None = None) -> None:
     setup_logging(settings)
     log.info(
         "starting %s | timezone=%s | interval=%smin | no_daily_cap=true | "
-        "hot_reload=source_catalog | restart_required=timezone,intervals,llm,images,paths",
+        "auto_review=%s/%smin/max%s | "
+        "hot_reload=source_catalog | restart_required=timezone,intervals,auto_publish,llm,images,paths",
         "telegram-ai-news-bot", settings.timezone, settings.interval_minutes,
+        "on" if settings.auto_publish_enabled else "off",
+        settings.auto_publish_interval_minutes, settings.auto_publish_max_per_cycle,
     )
 
     db = Database(settings.db_path)
@@ -120,6 +124,7 @@ async def run_bot(settings: Settings | None = None) -> None:
     )
     bot = Bot(token=settings.bot_token, default=DefaultBotProperties(parse_mode=None))
     publisher = Publisher(repo, settings, bot=bot, client=http, llm=llm)
+    auto_publisher = AutoPublisher(repo, settings, bot, llm, publisher)
     collector = Collector(repo, settings, http)
     source_manager = SourceManager.from_settings(settings, repo=repo)
 
@@ -141,6 +146,7 @@ async def run_bot(settings: Settings | None = None) -> None:
                 collector.settings = live
                 processor.settings = live
                 publisher.settings = live
+                auto_publisher.settings = live
                 active = sum(1 for s in live.sources if s.effectively_enabled())
                 log.info(
                     "source catalog reloaded from config.yaml: total=%d active=%d",
@@ -168,6 +174,24 @@ async def run_bot(settings: Settings | None = None) -> None:
             await processor.process_cycle()
         except Exception:  # noqa: BLE001
             log.exception("processor job crashed (will retry next cycle)")
+
+    async def job_auto_publish() -> None:
+        if repo.is_paused():
+            log.info("auto review skipped: paused")
+            return
+        reload_catalog_if_changed()
+        try:
+            report = await auto_publisher.run_cycle()
+        except Exception:  # noqa: BLE001
+            log.exception("auto review job crashed (will retry next cycle)")
+            return
+        if report.checked:
+            log.info(
+                "auto review cycle checked=%d published=%d edited=%d duplicates=%d "
+                "held=%d errors=%d publish_failed=%d",
+                report.checked, report.published, report.edited, report.duplicates,
+                report.held, report.errors, report.publish_failed,
+            )
 
     async def job_health() -> None:
         reload_catalog_if_changed()
@@ -205,6 +229,12 @@ async def run_bot(settings: Settings | None = None) -> None:
         id="process", max_instances=1, coalesce=True, misfire_grace_time=120,
         next_run_time=base_now + timedelta(seconds=25),
     )
+    scheduler.add_job(
+        job_auto_publish,
+        IntervalTrigger(minutes=settings.auto_publish_interval_minutes, timezone=tz),
+        id="auto_publish", max_instances=1, coalesce=True, misfire_grace_time=300,
+        next_run_time=base_now + timedelta(seconds=90),
+    )
     hh, mm = (int(x) for x in settings.daily_report_time.split(":"))
     scheduler.add_job(
         job_health, CronTrigger(hour=hh, minute=mm, timezone=tz),
@@ -226,7 +256,7 @@ async def run_bot(settings: Settings | None = None) -> None:
     ctx = BotContext(
         settings=settings, repo=repo, llm=llm, publisher=publisher,
         collector=collector, processor=processor, http=http,
-        source_manager=source_manager,
+        source_manager=source_manager, auto_publisher=auto_publisher,
     )
     dp.include_router(build_router(ctx, bot))
 
@@ -254,8 +284,13 @@ async def run_bot(settings: Settings | None = None) -> None:
     await _finish_pending_approved(bot, repo, settings, publisher)
 
     scheduler.start()
-    log.info("scheduler started: collect every %d min, process every %d min, daily health at %s (%s)",
-             settings.interval_minutes, settings.process_interval_minutes, settings.daily_report_time, settings.timezone)
+    log.info(
+        "scheduler started: collect every %d min, process every %d min, "
+        "auto review every %d min (max %d/cycle, enabled=%s), daily health at %s (%s)",
+        settings.interval_minutes, settings.process_interval_minutes,
+        settings.auto_publish_interval_minutes, settings.auto_publish_max_per_cycle,
+        settings.auto_publish_enabled, settings.daily_report_time, settings.timezone,
+    )
 
     if settings.admin_user_id:
         try:
