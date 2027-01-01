@@ -36,8 +36,14 @@ def test_short_post_with_photo_fits_caption_limit():
     assert d.has_photo is True
     assert d.length == len(d.plain) <= 1024
     assert "<b>" in d.html and "</b>" in d.html
-    assert "TechCrunch" in d.plain and "The Verge" in d.plain
-    assert "📌 منبع:" in d.plain
+    # Minimal public template: bold title, body, separator, channel handle.
+    assert d.plain.startswith("اوپن‌ای‌آی مدل تازه‌ای معرفی کرد\n\n")
+    assert "┈┈┈┈┈┈┈┈┈┈┈┈┈┈" in d.plain
+    assert d.plain.endswith("📡 @DigiVerc")
+    # No news-source names or legacy source/photo-credit lines in public posts.
+    assert "TechCrunch" not in d.plain and "The Verge" not in d.plain
+    assert "TechCrunch" not in d.html and "The Verge" not in d.html
+    assert "📌 منبع" not in d.plain and "📷 عکس" not in d.plain
 
 
 def test_text_longer_than_1024_is_sent_without_photo():
@@ -46,12 +52,14 @@ def test_text_longer_than_1024_is_sent_without_photo():
     assert d.has_photo is True
     assert d.mode == "text"
     assert 1024 < d.length <= 4096
+    assert "TechCrunch" not in d.plain and "The Verge" not in d.plain
+    assert d.plain.endswith("📡 @DigiVerc")
 
 
 def test_exactly_1024_still_uses_photo_and_one_more_switches_to_text():
     base = format_post(make_item(body_fa=""), SOURCES)
     assert base.mode == "photo"
-    assert "📷 عکس:" in base.plain
+    assert base.plain.endswith("📡 @DigiVerc")
     # Build a body that makes the total plain text exactly 1024 characters.
     # A non-empty body adds a blank-line separator ("\n\n") between title and body.
     filler_needed = 1024 - base.length - 2
@@ -59,23 +67,26 @@ def test_exactly_1024_still_uses_photo_and_one_more_switches_to_text():
     d = format_post(item, SOURCES)
     assert d.length == 1024
     assert d.mode == "photo"
-    assert "📷 عکس:" in d.plain
+    assert "📡 @DigiVerc" in d.plain
 
     item2 = make_item(body_fa="ا" * (filler_needed + 1))
     d2 = format_post(item2, SOURCES)
     assert d2.mode == "text"
     assert d2.has_photo is True
-    assert "📷 عکس:" not in d2.plain  # photo credit only appears when photo is attached
+    assert "📷 عکس" not in d2.plain and "📌 منبع" not in d2.plain
     assert d2.length <= 4096
+    assert d2.plain.endswith("📡 @DigiVerc")
 
 
-def test_very_long_text_is_truncated_to_4096_and_keeps_source_footer():
+def test_very_long_text_is_truncated_to_4096_and_keeps_channel_footer():
     item = make_item(body_fa="این یک متن بسیار طولانی برای آزمایش محدودیت تلگرام است. " * 150)
     d = format_post(item, SOURCES)
     assert d.mode == "text"
     assert d.length <= 4096
-    assert d.plain.endswith("📌 منبع: TechCrunch، The Verge")
-    assert d.plain.rstrip().endswith("…") or "📌 منبع" in d.plain
+    assert d.plain.endswith("📡 @DigiVerc")
+    assert "…" in d.plain
+    assert "TechCrunch" not in d.plain and "The Verge" not in d.plain
+    assert "📌 منبع" not in d.plain
     # HTML must be valid-ish and escaped.
     assert "<b>" in d.html and d.html.count("<b>") == 1
 
@@ -84,16 +95,28 @@ def test_without_image_short_text_is_sent_as_text():
     d = format_post(make_item(image_bytes=None), SOURCES)
     assert d.mode == "text"
     assert d.has_photo is False
+    assert "📡 @DigiVerc" in d.plain
 
 
 def test_ai_image_and_unverified_labels_and_html_escaping():
     item = make_item(ai_image=True, unverified=True, title_fa="عنوان <خطرناک> & تست", body_fa="متن با <b> تگ")
     d = format_post(item, [])
     assert "🤖 تصویر ساخته‌شده با هوش مصنوعی" in d.plain
-    assert "تأییدنشده" in d.plain
+    assert "⚠️ تأییدنشده" in d.plain
+    assert "TechCrunch" not in d.plain
     assert "&lt;خطرناک&gt;" in d.html
     assert "&amp;" in d.html
     assert "<b> تگ" not in d.html
+    assert d.plain.endswith("📡 @DigiVerc")
+
+
+def test_channel_handle_is_configurable_normalized_and_html_escaped():
+    d = format_post(make_item(image_bytes=None), SOURCES, channel_handle="Digi<Ver>&c")
+    assert d.plain.endswith("📡 @Digi<Ver>&c")
+    assert "📡 @Digi&lt;Ver&gt;&amp;c" in d.html
+    # A completely empty handle omits the separator/signature block.
+    d2 = format_post(make_item(image_bytes=None, unverified=False, ai_image=False), SOURCES, channel_handle="")
+    assert "┈┈" not in d2.plain and "📡" not in d2.plain
 
 
 def test_review_card_never_exceeds_4096_even_with_header_and_long_body():

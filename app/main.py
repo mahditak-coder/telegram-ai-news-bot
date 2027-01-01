@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
+from aiogram.types import BotCommand
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
@@ -24,6 +25,8 @@ from .pipeline import Collector, Processor
 from .publisher import Publisher, PublishResult
 from .repository import Repository, Status
 from .review import card_text, edit_card_safe, retry_keyboard, send_review_card
+from .source_manager import SourceManager
+from .sources import build_safe_client
 from .timeutil import now_ts
 
 log = logging.getLogger(__name__)
@@ -76,11 +79,14 @@ async def run_bot(settings: Settings | None = None) -> None:
     settings = settings or load_settings()
     settings.validate()
     setup_logging(settings)
-    log.info("starting %s | timezone=%s | interval=%smin | daily_cap=%s",
-             "telegram-ai-news-bot", settings.timezone, settings.interval_minutes, settings.daily_cap)
+    log.info(
+        "starting %s | timezone=%s | interval=%smin | no_daily_cap=true | "
+        "hot_reload=source_catalog | restart_required=timezone,intervals,llm,images,paths",
+        "telegram-ai-news-bot", settings.timezone, settings.interval_minutes,
+    )
 
     db = Database(settings.db_path)
-    repo = Repository(db)
+    repo = Repository(db, secrets=settings.secrets())
     installed_at = repo.ensure_installed_at()
     repo.sync_sources(settings.sources)
     interrupted = repo.recover_interrupted_publishes()
@@ -96,24 +102,29 @@ async def run_bot(settings: Settings | None = None) -> None:
 
     def on_llm_error(label: str, detail: str) -> None:
         try:
-            repo.record_llm_error(label, detail)
+            from .redaction import sanitize_text
+
+            repo.record_llm_error(label, sanitize_text(detail, settings.secrets()))
         except Exception:  # noqa: BLE001
             log.debug("could not record LLM error", exc_info=True)
 
     llm = LLMClient.from_settings(
         settings, on_request=on_llm_request, on_error=on_llm_error
     )
-    http = httpx.AsyncClient(
+    # Shared production client: DNS-pinned transport closes rebinding windows while
+    # source fetch/probe still validate each redirect hop through safe_stream().
+    http = build_safe_client(
         timeout=httpx.Timeout(settings.request_timeout_seconds),
         headers={"User-Agent": settings.user_agent},
         follow_redirects=True,
     )
     bot = Bot(token=settings.bot_token, default=DefaultBotProperties(parse_mode=None))
-    publisher = Publisher(repo, settings, bot=bot)
+    publisher = Publisher(repo, settings, bot=bot, client=http)
     collector = Collector(repo, settings, http)
+    source_manager = SourceManager.from_settings(settings, repo=repo)
 
     async def notify_review(item_id: int) -> bool:
-        return (await send_review_card(bot, repo, settings, item_id)) is not None
+        return (await send_review_card(bot, repo, ctx.settings, item_id)) is not None
 
     processor = Processor(repo, settings, llm, http, notify_review=notify_review)
 
@@ -121,10 +132,28 @@ async def run_bot(settings: Settings | None = None) -> None:
     tz = ZoneInfo(settings.timezone)
     scheduler = AsyncIOScheduler(timezone=tz)
 
+    def reload_catalog_if_changed() -> None:
+        """Pick up source edits made by CLI/OpenCode or a manual config edit."""
+        try:
+            if source_manager.refresh_if_changed():
+                live = source_manager.settings
+                ctx.settings = live
+                collector.settings = live
+                processor.settings = live
+                publisher.settings = live
+                active = sum(1 for s in live.sources if s.effectively_enabled())
+                log.info(
+                    "source catalog reloaded from config.yaml: total=%d active=%d",
+                    len(live.sources), active,
+                )
+        except Exception:  # noqa: BLE001 - never let a config reload crash a job
+            log.warning("source catalog reload failed", exc_info=True)
+
     async def job_collect() -> None:
         if repo.is_paused():
             log.info("collector skipped: paused")
             return
+        reload_catalog_if_changed()
         try:
             await collector.collect()
         except Exception:  # noqa: BLE001
@@ -134,31 +163,34 @@ async def run_bot(settings: Settings | None = None) -> None:
         if repo.is_paused():
             log.info("processor skipped: paused")
             return
+        reload_catalog_if_changed()
         try:
             await processor.process_cycle()
         except Exception:  # noqa: BLE001
             log.exception("processor job crashed (will retry next cycle)")
 
     async def job_health() -> None:
+        reload_catalog_if_changed()
         try:
-            await send_daily_health(bot, settings, repo)
+            await send_daily_health(bot, ctx.settings, repo)
         except Exception:  # noqa: BLE001
             log.exception("health job crashed")
 
     async def job_cleanup() -> None:
         try:
-            removed = repo.cleanup_old_items(now_ts(), settings.maintenance_retention_days)
+            current = ctx.settings
+            removed = repo.cleanup_old_items(now_ts(), current.maintenance_retention_days)
             if removed:
                 log.info("maintenance cleanup removed=%d items", removed)
-                repo.log_event("cleanup", f"removed={removed} retention_days={settings.maintenance_retention_days}")
+                repo.log_event("cleanup", f"removed={removed} retention_days={current.maintenance_retention_days}")
         except Exception:  # noqa: BLE001
             log.exception("maintenance cleanup job crashed")
 
     async def job_ping() -> None:
-        if not settings.healthcheck_ping_url:
+        if not ctx.settings.healthcheck_ping_url:
             return
         try:
-            await ping_healthcheck(settings, http)
+            await ping_healthcheck(ctx.settings, http)
         except Exception:  # noqa: BLE001
             log.exception("healthcheck ping job crashed")
 
@@ -194,6 +226,7 @@ async def run_bot(settings: Settings | None = None) -> None:
     ctx = BotContext(
         settings=settings, repo=repo, llm=llm, publisher=publisher,
         collector=collector, processor=processor, http=http,
+        source_manager=source_manager,
     )
     dp.include_router(build_router(ctx, bot))
 
@@ -203,6 +236,20 @@ async def run_bot(settings: Settings | None = None) -> None:
         log.info("bot connected as @%s (id=%s)", me.username, me.id)
     except Exception:  # noqa: BLE001
         log.exception("bot getMe failed at startup; check TELEGRAM_BOT_TOKEN")
+    try:
+        await bot.set_my_commands([
+            BotCommand(command="start", description="داشبورد مدیریت"),
+            BotCommand(command="menu", description="منوی مدیریت"),
+            BotCommand(command="status", description="وضعیت و آمار"),
+            BotCommand(command="test", description="آزمایش خبر"),
+            BotCommand(command="doctor", description="سلامت سیستم"),
+            BotCommand(command="diag", description="گزارش تشخیصی"),
+            BotCommand(command="pause", description="توقف کار خودکار"),
+            BotCommand(command="resume", description="ادامهٔ کار خودکار"),
+            BotCommand(command="help", description="راهنما"),
+        ])
+    except Exception as exc:  # noqa: BLE001 - menu is optional
+        log.warning("could not set bot commands menu: %s", type(exc).__name__)
 
     await _finish_pending_approved(bot, repo, settings, publisher)
 
@@ -214,7 +261,7 @@ async def run_bot(settings: Settings | None = None) -> None:
         try:
             await bot.send_message(
                 settings.admin_user_id,
-                "✅ ربات فعال شد و در حال کار است.\nبرای دیدن راهنما /start و برای وضعیت /status را بزنید.",
+                "✅ ربات فعال شد.\nبرای باز کردن داشبورد /start را بزنید.",
             )
         except Exception as exc:  # noqa: BLE001
             log.warning("could not send startup message to admin: %s", type(exc).__name__)

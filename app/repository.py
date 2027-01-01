@@ -8,9 +8,18 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Iterable, Sequence
 
-from .config import SourceConfig
+from .config import (
+    SourceConfig,
+    is_unverified_source,
+    source_authority,
+)
 from .db import Database
+from .redaction import sanitize_text
 from .timeutil import format_local, now_ts
+
+# Items waiting in a queue for this long move into an aged priority bucket so
+# continuous fresh inflow cannot starve them indefinitely.
+QUEUE_AGING_SECONDS = 3600
 
 
 class Status(str, Enum):
@@ -66,11 +75,25 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     Status.FAILED.value: {Status.PUBLISHING.value, Status.REJECTED.value, Status.PENDING_REVIEW.value},
 }
 
-# Statuses that still need work / are visible in the queue.
-QUEUE_STATUSES = (
+REVIEW_CLAIM_TTL_SECONDS = 300
+
+# Queue buckets. They partition QUEUE_STATUSES so their counts always sum to
+# queue_count() and each stage has a clear, non-overlapping label in the UI.
+QUEUE_PROCESSING_STATUSES = (
     Status.FRESH.value, Status.SCORED.value, Status.REWRITTEN.value,
-    Status.PENDING_REVIEW.value, Status.EDITING.value, Status.APPROVED.value,
-    Status.PUBLISHING.value, Status.STALE.value,
+)
+QUEUE_REVIEW_STATUSES = (
+    Status.PENDING_REVIEW.value, Status.EDITING.value,
+)
+QUEUE_PUBLISHING_STATUSES = (
+    Status.APPROVED.value, Status.PUBLISHING.value,
+)
+QUEUE_STALE_STATUSES = (Status.STALE.value,)
+QUEUE_STATUSES = (
+    *QUEUE_PROCESSING_STATUSES,
+    *QUEUE_REVIEW_STATUSES,
+    *QUEUE_PUBLISHING_STATUSES,
+    *QUEUE_STALE_STATUSES,
 )
 
 
@@ -106,11 +129,19 @@ class ItemDraft:
     published_at: int
     fetched_at: int
     unverified: bool = False
+    source_type: str = "media"
+    source_priority: int = 2
 
 
 class Repository:
-    def __init__(self, db: Database) -> None:
+    def __init__(self, db: Database, *, secrets: Iterable[str] = ()) -> None:
         self.db = db
+        self._secrets = tuple(str(s) for s in secrets if s)
+
+    def _sanitize(self, text: object, limit: int | None = None) -> str:
+        """Redact configured secrets and URL tokens before storing/logging."""
+        cleaned = sanitize_text(text, self._secrets)
+        return cleaned[:limit] if limit is not None else cleaned
 
     # ------------------------------------------------------------------
     # settings (key/value)
@@ -151,7 +182,7 @@ class Repository:
     def log_event(self, kind: str, detail: str, now: int | None = None) -> None:
         self.db.execute(
             "INSERT INTO events_log(ts, kind, detail) VALUES(?, ?, ?)",
-            (now or now_ts(), kind, detail[:500]),
+            (now or now_ts(), kind, self._sanitize(detail, 500)),
         )
 
     # ------------------------------------------------------------------
@@ -198,25 +229,129 @@ class Repository:
     def record_llm_error(self, label: str, detail: str, now: int | None = None) -> None:
         now = now or now_ts()
         self.set_setting("last_llm_error_at", str(now))
-        self.set_setting("last_llm_error", f"{label}: {detail}"[:300])
+        self.set_setting("last_llm_error", self._sanitize(f"{label}: {detail}", 300))
 
     # ------------------------------------------------------------------
     # sources health
     # ------------------------------------------------------------------
     def sync_sources(self, sources: Iterable[SourceConfig], now: int | None = None) -> None:
+        """Mirror config metadata into DB without deleting history or health.
+
+        Sources removed from config.yaml stay as rows with ``in_config=0`` and
+        ``enabled=0`` so old ``item_sources`` and health history stay intact.
+        No-op reads never bump ``updated_at`` and do not open a write transaction
+        when nothing changed.
+        """
+        source_list = list(sources)
+        desired: dict[str, tuple[SourceConfig, str, str]] = {}
+        for s in source_list:
+            options_json = json.dumps(dict(s.options or {}), ensure_ascii=False, sort_keys=True)
+            topics_json = json.dumps(list(s.topics or ()), ensure_ascii=False)
+            desired[s.id] = (s, options_json, topics_json)
+        existing_rows = self.db.query_all("SELECT * FROM sources")
+        existing: dict[str, dict[str, Any]] = {str(r["id"]): dict(r) for r in existing_rows}
+
+        def _same(row: dict[str, Any], s: SourceConfig, options_json: str, topics_json: str) -> bool:
+            return (
+                int(row.get("in_config", 1) or 0) == 1
+                and row.get("removed_at") is None
+                and str(row.get("name") or "") == s.name
+                and str(row.get("url") or "") == s.url
+                and float(row.get("weight") or 0.0) == float(s.weight)
+                and str(row.get("category") or "") == s.category
+                and str(row.get("language") or "") == s.language
+                and int(row.get("enabled") or 0) == int(s.effectively_enabled())
+                and str(row.get("source_type") or "media") == s.source_type
+                and int(row.get("editorial_priority") or 0) == int(s.editorial_priority)
+                and str(row.get("topics") or "") == topics_json
+                and str(row.get("platform") or "") == s.platform
+                and str(row.get("fetch_method") or "rss") == s.fetch_method
+                and int(row.get("interval_minutes") or 0) == int(s.interval_minutes)
+                and float(row.get("timeout_seconds") or 0.0) == float(s.timeout_seconds)
+                and str(row.get("options_json") or "{}") == options_json
+                and str(row.get("notes") or "") == s.notes
+            )
+
+        changed = False
+        for sid, (s, options_json, topics_json) in desired.items():
+            row = existing.get(sid)
+            if row is None or not _same(row, s, options_json, topics_json):
+                changed = True
+                break
+        if not changed:
+            for sid, row in existing.items():
+                if sid not in desired and int(row.get("in_config", 1) or 0) == 1:
+                    changed = True
+                    break
+        if not changed:
+            return
+
         now = now or now_ts()
+        seen_ids: list[str] = []
         with self.db.transaction() as conn:
-            for s in sources:
+            for s in source_list:
+                seen_ids.append(s.id)
+                options_json = desired[s.id][1]
+                topics_json = desired[s.id][2]
                 conn.execute(
                     """
-                    INSERT INTO sources(id, name, url, weight, category, language, enabled, updated_at)
-                    VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO sources(
+                        id, name, url, weight, category, language, enabled, updated_at,
+                        source_type, editorial_priority, topics, platform, fetch_method,
+                        interval_minutes, timeout_seconds, options_json, notes, in_config, removed_at
+                    )
+                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL)
                     ON CONFLICT(id) DO UPDATE SET
                         name=excluded.name, url=excluded.url, weight=excluded.weight,
                         category=excluded.category, language=excluded.language,
-                        enabled=excluded.enabled, updated_at=excluded.updated_at
+                        enabled=excluded.enabled, updated_at=excluded.updated_at,
+                        source_type=excluded.source_type,
+                        editorial_priority=excluded.editorial_priority,
+                        topics=excluded.topics, platform=excluded.platform,
+                        fetch_method=excluded.fetch_method,
+                        interval_minutes=excluded.interval_minutes,
+                        timeout_seconds=excluded.timeout_seconds,
+                        options_json=excluded.options_json, notes=excluded.notes,
+                        in_config=1, removed_at=NULL
+                    WHERE
+                        sources.name IS NOT excluded.name OR
+                        sources.url IS NOT excluded.url OR
+                        sources.weight IS NOT excluded.weight OR
+                        sources.category IS NOT excluded.category OR
+                        sources.language IS NOT excluded.language OR
+                        sources.enabled IS NOT excluded.enabled OR
+                        sources.source_type IS NOT excluded.source_type OR
+                        sources.editorial_priority IS NOT excluded.editorial_priority OR
+                        sources.topics IS NOT excluded.topics OR
+                        sources.platform IS NOT excluded.platform OR
+                        sources.fetch_method IS NOT excluded.fetch_method OR
+                        sources.interval_minutes IS NOT excluded.interval_minutes OR
+                        sources.timeout_seconds IS NOT excluded.timeout_seconds OR
+                        sources.options_json IS NOT excluded.options_json OR
+                        sources.notes IS NOT excluded.notes OR
+                        sources.in_config IS NOT 1 OR
+                        sources.removed_at IS NOT NULL
                     """,
-                    (s.id, s.name, s.url, s.weight, s.category, s.language, int(s.enabled), now),
+                    (
+                        s.id, s.name, s.url, s.weight, s.category, s.language,
+                        int(s.effectively_enabled()), now, s.source_type, s.editorial_priority,
+                        topics_json, s.platform, s.fetch_method, s.interval_minutes,
+                        s.timeout_seconds, options_json, s.notes,
+                    ),
+                )
+            if seen_ids:
+                placeholders = ",".join("?" for _ in seen_ids)
+                conn.execute(
+                    f"UPDATE sources SET enabled=0, in_config=0, "
+                    f"removed_at=COALESCE(removed_at, ?), updated_at=? "
+                    f"WHERE in_config=1 AND id NOT IN ({placeholders})",
+                    (now, now, *seen_ids),
+                )
+            else:
+                conn.execute(
+                    "UPDATE sources SET enabled=0, in_config=0, "
+                    "removed_at=COALESCE(removed_at, ?), updated_at=? WHERE in_config=1",
+                    (now, now),
                 )
 
     def record_source_success(self, source_id: str, entry_count: int, now: int | None = None) -> None:
@@ -238,7 +373,7 @@ class Repository:
                    consecutive_failures=consecutive_failures + 1, updated_at=?
             WHERE id=?
             """,
-            (now, error[:300], now, source_id),
+            (now, self._sanitize(error, 300), now, source_id),
         )
 
     def source_health(self) -> list[dict[str, Any]]:
@@ -305,9 +440,10 @@ class Repository:
         now = now or now_ts()
         cur = self.db.execute(
             "UPDATE items SET status=?, score=NULL, urgent=0, stale=0, reject_reason=NULL, "
-            "review_chat_id=NULL, review_message_id=NULL, review_sent_at=NULL, editing_version=NULL, "
+            "review_chat_id=NULL, review_message_id=NULL, review_sent_at=NULL, review_sending_at=NULL, "
+            "review_next_attempt_at=NULL, review_attempts=0, editing_version=NULL, "
             "approved_at=NULL, channel_published_at=NULL, channel_message_id=NULL, attempts=0, "
-            "last_error=NULL, updated_at=? WHERE id=? AND status IN ('rejected', 'failed', 'rewritten', 'pending_review')",
+            "next_attempt_at=NULL, last_error=NULL, updated_at=? WHERE id=? AND status IN ('rejected', 'failed', 'rewritten', 'pending_review')",
             (Status.FRESH.value, now, item_id),
         )
         if cur.rowcount:
@@ -328,13 +464,15 @@ class Repository:
             cur = self.db.execute(
                 """
                 INSERT INTO items(
-                    source_id, source_name, source_weight, url, canonical_url, title, title_norm,
+                    source_id, source_name, source_weight, source_type, source_priority,
+                    url, canonical_url, title, title_norm,
                     summary, language, category, image_url, published_at, fetched_at,
                     created_at, updated_at, status, unverified
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    draft.source_id, draft.source_name, draft.source_weight, draft.url, draft.canonical_url,
+                    draft.source_id, draft.source_name, draft.source_weight,
+                    draft.source_type, draft.source_priority, draft.url, draft.canonical_url,
                     draft.title, draft.title_norm, draft.summary, draft.language, draft.category,
                     draft.image_url, draft.published_at, draft.fetched_at, now, now, Status.FRESH.value,
                     int(draft.unverified),
@@ -364,37 +502,126 @@ class Repository:
 
     def add_item_source(
         self, item_id: int, *, source_id: str, source_name: str, url: str, title: str,
-        weight: float, now: int | None = None,
+        weight: float, now: int | None = None, source_type: str = "media",
+        source_priority: int = 2,
     ) -> bool:
         now = now or now_ts()
         cur = self.db.execute(
-            "INSERT OR IGNORE INTO item_sources(item_id, source_id, source_name, url, title, weight, added_at) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?)",
-            (item_id, source_id, source_name, url, title, weight, now),
+            "INSERT OR IGNORE INTO item_sources("
+            "item_id, source_id, source_name, url, title, weight, added_at, source_type, source_priority"
+            ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (item_id, source_id, source_name, url, title, weight, now, source_type, source_priority),
         )
         return bool(cur.rowcount)
 
     def item_sources(self, item_id: int) -> list[dict[str, Any]]:
         return [dict(r) for r in self.db.query_all(
-            "SELECT * FROM item_sources WHERE item_id = ? ORDER BY weight DESC, added_at ASC, source_id ASC",
+            "SELECT * FROM item_sources WHERE item_id = ? "
+            "ORDER BY source_priority DESC, weight DESC, added_at ASC, source_id ASC",
             (item_id,),
         )]
 
     def refresh_unverified(self, item_id: int, unverified_below: float) -> bool:
-        """An item is verified if its main source or any secondary source is trusted."""
+        """Verified if the primary source or any secondary source is trusted."""
         row = self.db.query_one(
-            "SELECT i.source_weight, "
-            "  (SELECT MAX(weight) FROM item_sources s WHERE s.item_id = i.id) AS max_secondary "
-            "FROM items i WHERE i.id = ?",
-            (item_id,),
+            "SELECT source_weight, source_type FROM items WHERE id = ?", (item_id,)
         )
         if not row:
             return False
-        best = max(float(row["source_weight"] or 0), float(row["max_secondary"] or 0))
-        unverified = best < unverified_below
+        trusted = not is_unverified_source(
+            str(row["source_type"] or "media"), float(row["source_weight"] or 0), unverified_below
+        )
+        if not trusted:
+            sources = self.db.query_all(
+                "SELECT weight, source_type FROM item_sources WHERE item_id = ?", (item_id,)
+            )
+            trusted = any(
+                not is_unverified_source(
+                    str(s["source_type"] or "media"), float(s["weight"] or 0), unverified_below
+                )
+                for s in sources
+            )
+        unverified = not trusted
         self.db.execute("UPDATE items SET unverified = ?, updated_at = ? WHERE id = ?",
                         (int(unverified), now_ts(), item_id))
         return unverified
+
+    def upgrade_primary_source(
+        self,
+        item_id: int,
+        *,
+        source_id: str,
+        source_name: str,
+        source_type: str,
+        source_priority: int,
+        weight: float,
+        url: str,
+        title: str,
+        title_norm: str,
+        summary: str,
+        canonical_url: str,
+        published_at: int,
+        image_url: str | None,
+        unverified_below: float,
+        now: int | None = None,
+    ) -> bool:
+        """Promote a higher-authority report to primary before review.
+
+        The previous primary source is preserved in ``item_sources``. Items that
+        already entered rewriting/review are never overwritten here.
+        """
+        now = now or now_ts()
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+            if not row:
+                return False
+            if str(row["status"]) not in (Status.FRESH.value, Status.SCORED.value, Status.STALE.value):
+                return False
+            old_auth = source_authority(
+                str(row["source_type"] or "media"), int(row["source_priority"] or 2),
+                float(row["source_weight"] or 0),
+            )
+            new_auth = source_authority(source_type, int(source_priority), float(weight))
+            if new_auth <= old_auth:
+                return False
+            if str(row["source_id"]) != source_id:
+                conn.execute(
+                    "INSERT OR IGNORE INTO item_sources("
+                    "item_id, source_id, source_name, url, title, weight, added_at, source_type, source_priority"
+                    ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        item_id, row["source_id"], row["source_name"], row["url"], row["title"],
+                        row["source_weight"], now, row["source_type"] or "media",
+                        int(row["source_priority"] or 2),
+                    ),
+                )
+            verified_primary = not is_unverified_source(
+                source_type, float(weight), unverified_below
+            )
+            secondary = conn.execute(
+                "SELECT weight, source_type FROM item_sources WHERE item_id = ?", (item_id,)
+            ).fetchall()
+            verified_secondary = any(
+                not is_unverified_source(
+                    str(s["source_type"] or "media"), float(s["weight"] or 0), unverified_below
+                )
+                for s in secondary
+            )
+            unverified = 0 if (verified_primary or verified_secondary) else 1
+            conn.execute(
+                """
+                UPDATE items SET source_id=?, source_name=?, source_weight=?,
+                    source_type=?, source_priority=?, url=?, canonical_url=?, title=?,
+                    title_norm=?, summary=?, published_at=?, image_url=?, unverified=?,
+                    updated_at=? WHERE id=?
+                """,
+                (
+                    source_id, source_name, weight, source_type, int(source_priority),
+                    url, canonical_url, title, title_norm, summary, int(published_at),
+                    image_url, unverified, now, item_id,
+                ),
+            )
+            return True
 
     # ------------------------------------------------------------------
     # state machine
@@ -437,6 +664,8 @@ class Repository:
         if not fields:
             return
         fields = dict(fields)
+        if "last_error" in fields and fields["last_error"] is not None:
+            fields["last_error"] = self._sanitize(fields["last_error"], 500)
         fields["updated_at"] = now or now_ts()
         cols = ", ".join(f"{k} = ?" for k in fields)
         self.db.execute(f"UPDATE items SET {cols} WHERE id = ?", (*fields.values(), item_id))
@@ -466,6 +695,16 @@ class Repository:
         )
         return int(row["n"]) if row else 0
 
+    def queue_breakdown(self) -> dict[str, int]:
+        """Non-overlapping queue counts; values sum to ``queue_count()``."""
+        counts = self.counts_by_status()
+        return {
+            "processing": sum(counts.get(s, 0) for s in QUEUE_PROCESSING_STATUSES),
+            "review": sum(counts.get(s, 0) for s in QUEUE_REVIEW_STATUSES),
+            "publishing": sum(counts.get(s, 0) for s in QUEUE_PUBLISHING_STATUSES),
+            "stale": sum(counts.get(s, 0) for s in QUEUE_STALE_STATUSES),
+        }
+
     def count_for_status(self, statuses: Sequence[str]) -> int:
         placeholders = ",".join("?" for _ in statuses)
         row = self.db.query_one(f"SELECT COUNT(*) AS n FROM items WHERE status IN ({placeholders})", tuple(statuses))
@@ -488,11 +727,21 @@ class Repository:
         # Items already scored keep their score and stay candidates with low priority.
         return cur.rowcount or 0
 
-    def get_unscored(self, limit: int) -> list[dict[str, Any]]:
+    def get_unscored(self, limit: int, now: int | None = None) -> list[dict[str, Any]]:
+        now = now or now_ts()
+        aged_cutoff = now - QUEUE_AGING_SECONDS
         rows = self.db.query_all(
-            "SELECT * FROM items WHERE status IN ('fresh', 'stale') AND score IS NULL "
-            "ORDER BY stale ASC, published_at DESC LIMIT ?",
-            (limit,),
+            """
+            SELECT * FROM items
+            WHERE status IN ('fresh', 'stale') AND score IS NULL
+              AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+            ORDER BY
+                CASE WHEN updated_at <= ? THEN 0 ELSE 1 END ASC,
+                CASE WHEN updated_at <= ? THEN updated_at END ASC,
+                stale ASC, published_at DESC, id ASC
+            LIMIT ?
+            """,
+            (now, aged_cutoff, aged_cutoff, limit),
         )
         return [dict(r) for r in rows]
 
@@ -536,7 +785,8 @@ class Repository:
             if score < min_score and not urgent:
                 expires = int(now + cooldown_days * 86400)
                 conn.execute(
-                    "UPDATE items SET score=?, urgent=?, status=?, reject_reason='low_score', updated_at=? WHERE id=?",
+                    "UPDATE items SET score=?, urgent=?, status=?, reject_reason='low_score', "
+                    "next_attempt_at=NULL, updated_at=? WHERE id=?",
                     (score, 0, Status.REJECTED.value, now, item_id),
                 )
                 for key in seen_keys(str(row["canonical_url"]), str(row["title_norm"])):
@@ -549,34 +799,31 @@ class Repository:
                 return Status.REJECTED.value
             new_status = Status.STALE.value if row["status"] == Status.STALE.value else Status.SCORED.value
             conn.execute(
-                "UPDATE items SET score=?, urgent=?, status=?, updated_at=? WHERE id=?",
+                "UPDATE items SET score=?, urgent=?, status=?, next_attempt_at=NULL, updated_at=? WHERE id=?",
                 (score, int(urgent), new_status, now, item_id),
             )
             return new_status
 
-    def get_rewrite_candidates(self, limit: int = 20) -> list[dict[str, Any]]:
+    def get_rewrite_candidates(
+        self, limit: int = 20, now: int | None = None
+    ) -> list[dict[str, Any]]:
+        now = now or now_ts()
+        aged_cutoff = now - QUEUE_AGING_SECONDS
         rows = self.db.query_all(
             """
             SELECT * FROM items
             WHERE status IN ('scored', 'stale') AND score IS NOT NULL
-            ORDER BY urgent DESC, stale ASC, score DESC, published_at DESC
+              AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+            ORDER BY urgent DESC,
+                     CASE WHEN updated_at <= ? THEN 0 ELSE 1 END ASC,
+                     CASE WHEN updated_at <= ? THEN updated_at END ASC,
+                     stale ASC, score DESC,
+                     source_priority DESC, source_weight DESC, published_at DESC, id ASC
             LIMIT ?
             """,
-            (limit,),
+            (now, aged_cutoff, aged_cutoff, limit),
         )
         return [dict(r) for r in rows]
-
-    def count_today_in_review_or_published(self, start_ts: int, end_ts: int) -> int:
-        """Non-urgent items that entered review today and were not rejected."""
-        row = self.db.query_one(
-            """
-            SELECT COUNT(*) AS n FROM items
-            WHERE review_sent_at IS NOT NULL AND review_sent_at >= ? AND review_sent_at < ?
-              AND urgent = 0 AND status != 'rejected'
-            """,
-            (start_ts, end_ts),
-        )
-        return int(row["n"]) if row else 0
 
     def count_published_today(self, start_ts: int, end_ts: int) -> int:
         row = self.db.query_one(
@@ -616,7 +863,7 @@ class Repository:
             version = current_version + 1 if new_version else current_version
             conn.execute(
                 "UPDATE items SET title_fa=?, body_fa=?, version=?, status=?, editing_version=NULL, "
-                "updated_at=?, last_error=NULL WHERE id=?",
+                "updated_at=?, next_attempt_at=NULL, last_error=NULL WHERE id=?",
                 (title_fa, body_fa, version, target_status, now, item_id),
             )
             # Record the version; replace if the same version is being regenerated in place.
@@ -706,19 +953,74 @@ class Repository:
 
     def mark_review_sent(
         self, item_id: int, chat_id: int, message_id: int, now: int | None = None
-    ) -> None:
+    ) -> bool:
+        """Store the delivered card id once; never overwrite an existing card id."""
         now = now or now_ts()
-        self.db.execute(
+        cur = self.db.execute(
             "UPDATE items SET review_chat_id=?, review_message_id=?, "
-            "review_sent_at=COALESCE(review_sent_at, ?), updated_at=? WHERE id=?",
+            "review_sent_at=COALESCE(review_sent_at, ?), review_sending_at=NULL, "
+            "review_next_attempt_at=NULL, review_attempts=0, updated_at=? "
+            "WHERE id=? AND review_message_id IS NULL",
             (chat_id, message_id, now, now, item_id),
         )
+        return bool(cur.rowcount)
 
-    def get_unsent_reviews(self, limit: int = 10) -> list[dict[str, Any]]:
+    def claim_review_send(
+        self, item_id: int, now: int | None = None, *,
+        claim_ttl: int = REVIEW_CLAIM_TTL_SECONDS,
+    ) -> bool:
+        """Atomically claim a pending review card send (prevents concurrent duplicates)."""
+        now = now or now_ts()
+        cur = self.db.execute(
+            "UPDATE items SET review_sending_at=?, updated_at=? WHERE id=? AND status='pending_review' "
+            "AND title_fa IS NOT NULL AND review_message_id IS NULL "
+            "AND (review_sending_at IS NULL OR review_sending_at < ?)",
+            (now, now, item_id, now - int(claim_ttl)),
+        )
+        return bool(cur.rowcount)
+
+    def release_review_claim(self, item_id: int, now: int | None = None) -> None:
+        now = now or now_ts()
+        self.db.execute(
+            "UPDATE items SET review_sending_at=NULL, updated_at=? "
+            "WHERE id=? AND review_message_id IS NULL",
+            (now, item_id),
+        )
+
+    def mark_review_failed(
+        self, item_id: int, *, now: int | None = None,
+        base_seconds: float = 30.0, max_seconds: float = 600.0, min_delay: int = 0,
+    ) -> tuple[int, int]:
+        """Release the send claim and schedule an exponential-backoff retry.
+
+        Returns (attempt_count, retry_delay_seconds).
+        """
+        now = now or now_ts()
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT review_attempts FROM items WHERE id = ?", (item_id,)).fetchone()
+            attempts = (int(row["review_attempts"]) if row else 0) + 1
+            exponent = min(max(attempts - 1, 0), 10)
+            delay = min(
+                float(max_seconds),
+                max(float(min_delay), float(base_seconds) * (2 ** exponent)),
+            )
+            delay_int = max(0, int(delay))
+            conn.execute(
+                "UPDATE items SET review_sending_at=NULL, review_attempts=?, "
+                "review_next_attempt_at=?, updated_at=? WHERE id=?",
+                (attempts, now + delay_int, now, item_id),
+            )
+        return attempts, delay_int
+
+    def get_unsent_reviews(self, limit: int = 10, now: int | None = None) -> list[dict[str, Any]]:
+        now = now or now_ts()
         rows = self.db.query_all(
             "SELECT * FROM items WHERE status = 'pending_review' AND title_fa IS NOT NULL "
-            "AND review_message_id IS NULL ORDER BY updated_at ASC LIMIT ?",
-            (limit,),
+            "AND review_message_id IS NULL "
+            "AND (review_next_attempt_at IS NULL OR review_next_attempt_at <= ?) "
+            "AND (review_sending_at IS NULL OR review_sending_at < ?) "
+            "ORDER BY updated_at ASC LIMIT ?",
+            (now, now - REVIEW_CLAIM_TTL_SECONDS, limit),
         )
         return [dict(r) for r in rows]
 
@@ -732,9 +1034,16 @@ class Repository:
         )
 
     def record_attempt_failure(
-        self, item_id: int, error: str, *, max_attempts: int, now: int | None = None
+        self,
+        item_id: int,
+        error: str,
+        *,
+        max_attempts: int,
+        now: int | None = None,
+        base_seconds: float = 3.0,
+        max_seconds: float = 3600.0,
     ) -> str | None:
-        """Increment attempts; mark failed once the limit is hit. Returns new status."""
+        """Increment attempts, schedule exponential backoff, fail at max attempts."""
         now = now or now_ts()
         with self.db.transaction() as conn:
             row = conn.execute("SELECT attempts, status FROM items WHERE id = ?", (item_id,)).fetchone()
@@ -746,9 +1055,23 @@ class Repository:
                 Status.PUBLISHED.value, Status.PUBLISHING.value, Status.PENDING_REVIEW.value, Status.EDITING.value
             ):
                 new_status = Status.FAILED.value
+            next_attempt_at: int | None = None
+            if new_status not in (
+                Status.FAILED.value, Status.PUBLISHED.value, Status.PUBLISHING.value,
+                Status.PENDING_REVIEW.value, Status.EDITING.value,
+            ):
+                exponent = min(max(attempts - 1, 0), 10)
+                delay = min(
+                    float(max_seconds),
+                    max(1.0, float(base_seconds) * (2 ** exponent)),
+                )
+                next_attempt_at = now + max(1, int(delay))
             conn.execute(
-                "UPDATE items SET attempts=?, last_error=?, status=?, updated_at=? WHERE id=?",
-                (attempts, error[:500], new_status, now, item_id),
+                "UPDATE items SET attempts=?, last_error=?, status=?, next_attempt_at=?, updated_at=? WHERE id=?",
+                (
+                    attempts, self._sanitize(error, 500), new_status,
+                    next_attempt_at, now, item_id,
+                ),
             )
             return new_status
 
@@ -880,14 +1203,15 @@ class Repository:
         """Record a publish failure. ``ambiguous`` means delivery may have happened."""
         now = now or now_ts()
         state = "unknown" if ambiguous else "failed_confirmed"
+        safe_error = self._sanitize(error, 500)
         with self.db.transaction() as conn:
             conn.execute(
                 "UPDATE publish_log SET state=?, error=?, sent_at=NULL WHERE item_id=?",
-                (state, error[:500], item_id),
+                (state, safe_error, item_id),
             )
             conn.execute(
                 "UPDATE items SET status=?, version=?, last_error=?, updated_at=? WHERE id=?",
-                (Status.FAILED.value, version, error[:500], now, item_id),
+                (Status.FAILED.value, version, safe_error, now, item_id),
             )
         return state
 
@@ -919,6 +1243,16 @@ class Repository:
     def get_items_by_status(self, status: str, limit: int = 20) -> list[dict[str, Any]]:
         rows = self.db.query_all(
             "SELECT * FROM items WHERE status = ? ORDER BY updated_at ASC LIMIT ?", (status, limit)
+        )
+        return [dict(r) for r in rows]
+
+    def list_pending_reviews(self, limit: int = 4, offset: int = 0) -> list[dict[str, Any]]:
+        """Pending-approval items (plus any item currently being edited), newest first."""
+        rows = self.db.query_all(
+            "SELECT * FROM items WHERE status IN ('pending_review', 'editing') "
+            "ORDER BY CASE status WHEN 'editing' THEN 0 ELSE 1 END, updated_at DESC, id DESC "
+            "LIMIT ? OFFSET ?",
+            (limit, offset),
         )
         return [dict(r) for r in rows]
 

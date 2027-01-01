@@ -13,7 +13,7 @@ import httpx
 
 from .config import ImageGenConfig, Settings
 from .post import is_http_url
-from .sources import ImageError, download_image, sniff_image_mime
+from .sources import MAX_RESPONSE_BYTES, ImageError, download_image, safe_stream, sniff_image_mime
 
 log = logging.getLogger(__name__)
 
@@ -74,9 +74,10 @@ async def fetch_og_image(
     headers = {"Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1"}
     if request_headers:
         headers.update({str(k): str(v) for k, v in request_headers.items()})
+    effective_limit = max(1, min(int(max_bytes), MAX_RESPONSE_BYTES))
     try:
-        async with client.stream(
-            "GET", article_url, timeout=timeout, follow_redirects=True, headers=headers
+        async with safe_stream(
+            client, "GET", article_url, timeout=timeout, headers=headers
         ) as response:
             if response.status_code >= 400:
                 return None
@@ -85,13 +86,13 @@ async def fetch_og_image(
             async for chunk in response.aiter_bytes():
                 if not chunk:
                     continue
-                remaining = max_bytes - total
+                remaining = effective_limit - total
                 if remaining <= 0:
                     break
                 piece = chunk[:remaining]
                 chunks.append(piece)
                 total += len(piece)
-                if total >= max_bytes:
+                if total >= effective_limit:
                     break
             final_url = str(response.url or article_url)
         page = b"".join(chunks).decode("utf-8", errors="ignore")
@@ -138,7 +139,12 @@ async def generate_image(
         "size": gen.size,
     }
     own_client = client is None
-    http = client or httpx.AsyncClient(timeout=gen.timeout_seconds, follow_redirects=True)
+    if client is not None:
+        http = client
+    else:
+        from .sources import build_safe_client
+
+        http = build_safe_client(timeout=gen.timeout_seconds, follow_redirects=True)
     try:
         response = None
         for payload in ({**base_payload, "response_format": "b64_json"}, base_payload):
@@ -163,7 +169,7 @@ async def generate_image(
             return raw, mime
         image_url = first.get("url")
         if image_url:
-            return await download_image(http, image_url, max_bytes=9_000_000, timeout=gen.timeout_seconds)
+            return await download_image(http, image_url, timeout=gen.timeout_seconds)
         raise ImageError("image API response has neither b64_json nor url")
     except ImageError:
         raise

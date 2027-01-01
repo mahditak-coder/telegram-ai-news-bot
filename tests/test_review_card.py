@@ -35,7 +35,7 @@ SOURCES = [
 def test_review_card_layout_status_title_paragraphs_source_link_score_id():
     card = format_card(make_card_item(urgent=True), SOURCES)
     lines = card.split("\n")
-    assert lines[0] == "📝 پیش‌نویس خبر  🔴 فوری"
+    assert lines[0] == "📝 <b>پیش‌نویس خبر</b>  ·  🔴 فوری"
     assert "<b>اوپن‌ای‌آی مدل تازه‌ای معرفی کرد</b>" in card
     assert "پاراگراف اول دربارهٔ مدل تازه است.\n\nپاراگراف دوم دربارهٔ زمان عرضه است." in card
     assert "┈┈┈┈┈┈┈┈┈┈┈┈┈┈" in card
@@ -69,7 +69,7 @@ def test_review_card_status_header_keeps_urgent_marker_and_escapes_header():
     card = format_card(
         make_card_item(urgent=True), SOURCES, extra_header="✅ منتشر شد <تست>"
     )
-    assert card.split("\n", 1)[0] == "✅ منتشر شد &lt;تست&gt;  🔴 فوری"
+    assert card.split("\n", 1)[0] == "✅ منتشر شد &lt;تست&gt;  ·  🔴 فوری"
     assert "فوری" in card
 
 
@@ -77,29 +77,38 @@ def test_review_keyboard_has_clean_short_labels_in_required_rows():
     kb = review_keyboard(7, 2)
     rows = [[btn.text for btn in row] for row in kb.inline_keyboard]
     assert rows == [
-        ["✅ تأیید", "❌ رد"],
+        ["✅ تأیید و انتشار"],
         ["✏️ ویرایش", "🔄 بازنویسی"],
-        ["🚫 انصراف"],
+        ["❌ رد", "🚫 انصراف"],
     ]
     callbacks = [[btn.callback_data for btn in row] for row in kb.inline_keyboard]
     assert callbacks == [
-        ["rv:approve:7:2", "rv:reject:7:2"],
+        ["rv:approve:7:2"],
         ["rv:edit:7:2", "rv:rewrite:7:2"],
-        ["rv:cancel:7:2"],
+        ["rv:reject:7:2", "rv:cancel:7:2"],
     ]
 
 
-def test_photo_credit_for_original_and_og_images_but_not_ai_generated():
+def test_public_post_omits_source_credits_for_all_image_modes_but_review_card_keeps_them():
     item = make_card_item(image_bytes=b"fake-image", image_source="og")
     d = format_post(item, SOURCES)
     assert d.mode == "photo"
-    assert "📌 منبع: TechCrunch، The Verge" in d.plain
-    assert "📷 عکس: TechCrunch، The Verge" in d.plain
+    assert "📌 منبع" not in d.plain and "📷 عکس" not in d.plain
+    assert "TechCrunch" not in d.plain and "The Verge" not in d.plain
+    assert "TechCrunch" not in d.html and "The Verge" not in d.html
+    assert "📡 @DigiVerc" in d.plain
 
     item_orig = make_card_item(image_bytes=b"fake-image", image_source="original")
-    assert "📷 عکس:" in format_post(item_orig, SOURCES).plain
+    orig_post = format_post(item_orig, SOURCES)
+    assert orig_post.mode == "photo"
+    assert "📷 عکس" not in orig_post.plain and "TechCrunch" not in orig_post.plain
 
     item_ai = make_card_item(image_bytes=b"fake-image", image_source="generated", ai_image=True)
     ai_post = format_post(item_ai, SOURCES)
-    assert "📷 عکس:" not in ai_post.plain
+    assert "📷 عکس" not in ai_post.plain
+    assert "TechCrunch" not in ai_post.plain
     assert "🤖 تصویر ساخته‌شده با هوش مصنوعی" in ai_post.plain
+
+    # Admin review card intentionally keeps source names for editorial review.
+    card = format_card(item, SOURCES)
+    assert "🏷 منبع: TechCrunch، The Verge" in card

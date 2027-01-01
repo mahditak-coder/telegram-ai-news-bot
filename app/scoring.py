@@ -18,7 +18,13 @@ Scoring guide:
 - 4-6: incremental updates, smaller funding rounds, useful industry analysis, minor partnerships.
 - 1-3: rumors, opinion pieces, listicles, minor updates, marketing posts, unrelated general news.
 
-Set "urgent": true ONLY for genuinely breaking, high-impact news that should be published even if today's quota is full
+Source quality and confirmation:
+- Source hierarchy (strongest first): official first-party announcement > official release notes/changelog > specialist media > general reputable media > community/aggregator.
+- Treat official announcements and official release notes as confirmed first-party claims; do not let a low-trust repost outrank or override an official source reporting the same event.
+- Community, aggregator, or item.unverified=true content is unconfirmed: score it conservatively, do not treat it as established fact, and prefer waiting for corroboration from an official or reputable source.
+- Use the source_type, source_trust, editorial_priority and unverified fields in each item as context when judging credibility and significance.
+
+Set "urgent": true ONLY for genuinely breaking, high-impact news
 (e.g. a frontier model launch, a global outage/breach affecting many users, a major acquisition, a new law directly affecting tech).
 Routine news must have "urgent": false.
 
@@ -102,6 +108,10 @@ def build_scoring_messages(items: Sequence[Mapping[str, Any]]) -> list[dict[str,
                 "title": str(item.get("title") or "")[:300],
                 "summary": str(item.get("summary") or "")[:700],
                 "source": str(item.get("source_name") or ""),
+                "source_type": str(item.get("source_type") or "media"),
+                "source_trust": round(float(item.get("source_weight") or 0.0), 3),
+                "editorial_priority": int(item.get("source_priority") or 2),
+                "unverified": bool(item.get("unverified")),
                 "category": str(item.get("category") or "world"),
                 "language": str(item.get("language") or "en"),
                 "published_at": pub_iso,

@@ -21,7 +21,7 @@ def build_daily_health_text(settings: Settings, repo: Repository) -> str:
     last_collect_raw = repo.get_setting("last_collection_at")
     last_collect = int(last_collect_raw) if last_collect_raw else None
     health = {h["id"]: h for h in repo.source_health()}
-    enabled = [s for s in settings.sources if s.enabled]
+    enabled = [s for s in settings.sources if s.effectively_enabled()]
     healthy = 0
     broken: list[str] = []
     for s in enabled:
@@ -31,12 +31,14 @@ def build_daily_health_text(settings: Settings, repo: Repository) -> str:
         else:
             name = s["name"] if isinstance(s, dict) else s.name
             broken.append(name)
+    queue = repo.queue_breakdown()
 
     lines = [
         "🩺 گزارش سلامت روزانه ربات",
         f"زمان: {format_local(now, settings.timezone)}",
         f"وضعیت: {'⏸ متوقف (pause)' if paused else '▶️ فعال'}",
-        f"صف کاری: {repo.queue_count()} خبر",
+        f"صف پردازش: {queue['processing']} خبر · کهنه: {queue['stale']}",
+        f"منتظر تأیید/ویرایش: {queue['review']} · در نوبت انتشار: {queue['publishing']}",
         f"آخرین جمع‌آوری: {format_local(last_collect, settings.timezone)} ({format_age(last_collect, now)})",
         f"منابع سالم: {healthy}/{len(enabled)}",
     ]
@@ -85,7 +87,12 @@ async def ping_healthcheck(settings: Settings, client: httpx.AsyncClient | None 
         log.warning("healthcheck ping skipped: URL is not http/https")
         return False
     own_client = client is None
-    http = client or httpx.AsyncClient(timeout=10.0, follow_redirects=True)
+    if client is not None:
+        http = client
+    else:
+        from .sources import build_safe_client
+
+        http = build_safe_client(timeout=10.0, follow_redirects=True)
     try:
         response = await http.get(url, timeout=10.0)
         ok = 200 <= int(response.status_code) < 400

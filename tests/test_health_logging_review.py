@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+from types import SimpleNamespace
+
+import pytest
 
 from app.config import SourceConfig
 from app.health import build_daily_health_text
 from app.logging_setup import REDACTED, RedactingFormatter, setup_logging
-from app.review import parse_callback, retry_keyboard, review_keyboard
+from app.repository import Status
+from app.review import parse_callback, retry_keyboard, review_keyboard, send_review_card
 from app.timeutil import now_ts
+from conftest import insert_item
 
 
 def _log_text(record: logging.LogRecord, secrets: tuple[str, ...]) -> str:
@@ -81,15 +86,32 @@ def test_daily_health_message_reports_state_and_stale_collection(repo, settings)
     assert "منابع مشکل‌دار" not in text2
 
 
+def test_daily_health_uses_effective_sources_and_separate_queue_counts(repo, settings):
+    now = now_ts()
+    ok_src = SourceConfig(id="techcrunch", name="TechCrunch", url="https://tc.test/feed", weight=0.9)
+    unsupported = SourceConfig(
+        id="broken_method", name="Broken Method", url="https://broken.test/feed",
+        fetch_method="html_custom", enabled=True,
+    )
+    s = dataclasses.replace(settings, sources=(ok_src, unsupported))
+    repo.sync_sources(s.sources, now=now)
+    text = build_daily_health_text(s, repo)
+    # Unsupported methods are effectively disabled everywhere, including health counts.
+    assert "منابع سالم: 0/1" in text
+    assert "صف پردازش: 0 خبر · کهنه: 0" in text
+    assert "منتظر تأیید/ویرایش: 0 · در نوبت انتشار: 0" in text
+    assert "صف کاری" not in text
+
+
 def test_review_keyboards_and_callback_data_roundtrip():
     kb = review_keyboard(42, 3)
     callbacks = [btn.callback_data for row in kb.inline_keyboard for btn in row]
     assert callbacks == [
-        "rv:approve:42:3", "rv:reject:42:3", "rv:edit:42:3", "rv:rewrite:42:3", "rv:cancel:42:3",
+        "rv:approve:42:3", "rv:edit:42:3", "rv:rewrite:42:3", "rv:reject:42:3", "rv:cancel:42:3",
     ]
     labels = [btn.text for row in kb.inline_keyboard for btn in row]
-    assert labels == ["✅ تأیید", "❌ رد", "✏️ ویرایش", "🔄 بازنویسی", "🚫 انصراف"]
-    assert [len(row) for row in kb.inline_keyboard] == [2, 2, 1]
+    assert labels == ["✅ تأیید و انتشار", "✏️ ویرایش", "🔄 بازنویسی", "❌ رد", "🚫 انصراف"]
+    assert [len(row) for row in kb.inline_keyboard] == [1, 2, 2]
 
     for data, expected in [("rv:approve:42:3", ("approve", 42, 3)), ("rv:rewrite:7:12", ("rewrite", 7, 12))]:
         assert parse_callback(data) == expected
@@ -100,3 +122,45 @@ def test_review_keyboards_and_callback_data_roundtrip():
     retry_kb = retry_keyboard(9, 2)
     retry_cb = [btn.callback_data for row in retry_kb.inline_keyboard for btn in row]
     assert retry_cb == ["rv:retry:9:2", "rv:cancel:9:2"]
+
+
+@pytest.mark.asyncio
+async def test_review_card_is_sent_once_and_failed_send_backs_off(repo, settings):
+    s = dataclasses.replace(
+        settings, admin_user_id=123456, card_delay_seconds=0.0,
+        review_retry_base_seconds=30.0, review_retry_max_seconds=600.0,
+    )
+    item_id = insert_item(repo)
+    assert repo.set_score(item_id, 8.0, False, min_score=4.0) == Status.SCORED.value
+    assert repo.transition(item_id, Status.REWRITTEN.value)
+    assert repo.save_rewrite(item_id, "عنوان", "متن خبر", origin="rewrite") == 1
+
+    class FakeBot:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.fail = True
+
+        async def send_message(self, **kwargs):
+            self.calls += 1
+            if self.fail:
+                raise RuntimeError("network down")
+            return SimpleNamespace(message_id=501)
+
+    bot = FakeBot()
+    assert await send_review_card(bot, repo, s, item_id) is None
+    assert bot.calls == 1
+    item = repo.get_item(item_id)
+    assert item["review_message_id"] is None
+    assert item["review_attempts"] == 1
+    assert item["review_next_attempt_at"] > now_ts()
+    now = now_ts()
+    assert repo.get_unsent_reviews(now=now) == []
+    assert [r["id"] for r in repo.get_unsent_reviews(now=now + 31)] == [item_id]
+
+    bot.fail = False
+    assert await send_review_card(bot, repo, s, item_id) == 501
+    assert await send_review_card(bot, repo, s, item_id) == 501
+    assert bot.calls == 2  # second call returns the stored card id, no duplicate send
+    item = repo.get_item(item_id)
+    assert item["review_message_id"] == 501
+    assert item["review_attempts"] == 0 and item["review_next_attempt_at"] is None

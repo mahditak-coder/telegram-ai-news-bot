@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 
+import httpx
 import pytest
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.methods import SendMessage
@@ -159,3 +161,30 @@ async def test_publisher_prefers_photo_when_caption_fits(repo, settings):
     result = await publisher.publish_approved(item_id, 1)
     assert result.status == "published"
     assert sender.deliveries[0].mode == "photo"
+
+
+@pytest.mark.asyncio
+async def test_image_is_downloaded_only_when_an_approved_item_is_published(repo, settings):
+    item_id = insert_item(repo, url="https://news.test/approved", image_url="https://news.test/pic.jpg")
+    assert repo.set_score(item_id, 9.0, False, min_score=4.0) == Status.SCORED.value
+    assert repo.transition(item_id, Status.REWRITTEN.value)
+    assert repo.save_rewrite(item_id, "عنوان", "متن کوتاه", origin="rewrite") == 1
+    assert repo.approve(item_id, 1) is True
+    assert repo.get_item(item_id)["image_bytes"] is None
+
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        return httpx.Response(200, content=b"\xff\xd8\xff\xe0fake-jpeg")
+
+    s = dataclasses.replace(settings, images_enabled=True, image_og_enabled=False)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        sender = FakeSender()
+        publisher = Publisher(repo, s, send_post=sender, client=client)
+        result = await publisher.publish_approved(item_id, 1)
+
+    assert result.status == "published"
+    assert requested == ["https://news.test/pic.jpg"]
+    assert sender.deliveries[0].mode == "photo"
+    assert repo.get_item(item_id)["image_bytes"]

@@ -110,6 +110,109 @@ def make_review_item(repo, n: int) -> int:
     return item_id
 
 
+def _add_status(repo, status: str, n: int) -> int:
+    item_id = insert_item(
+        repo,
+        url=f"https://example.com/status-{status}-{n}",
+        title=f"Status {status} story {n}",
+        published_at=now_ts() - 100,
+        fetched_at=now_ts(),
+    )
+    repo.db.execute("UPDATE items SET status = ? WHERE id = ?", (status, item_id))
+    return item_id
+
+
+def test_queue_breakdown_partitions_queue_count(repo):
+    for status, count in (
+        (Status.FRESH.value, 2),
+        (Status.SCORED.value, 1),
+        (Status.REWRITTEN.value, 1),
+        (Status.PENDING_REVIEW.value, 1),
+        (Status.EDITING.value, 1),
+        (Status.APPROVED.value, 1),
+        (Status.PUBLISHING.value, 1),
+        (Status.STALE.value, 2),
+        (Status.PUBLISHED.value, 2),
+        (Status.REJECTED.value, 1),
+        (Status.FAILED.value, 1),
+    ):
+        for n in range(count):
+            _add_status(repo, status, n)
+
+    breakdown = repo.queue_breakdown()
+    assert breakdown == {
+        "processing": 4,
+        "review": 2,
+        "publishing": 2,
+        "stale": 2,
+    }
+    assert sum(breakdown.values()) == repo.queue_count() == 10
+
+
+def test_dashboard_and_status_show_separate_queue_stages_without_quota_wording(repo, settings):
+    from app.ui import build_dashboard_text, build_status_text
+
+    for status, count in (
+        (Status.FRESH.value, 2), (Status.SCORED.value, 1), (Status.REWRITTEN.value, 1),
+        (Status.PENDING_REVIEW.value, 1), (Status.EDITING.value, 1),
+        (Status.APPROVED.value, 1), (Status.PUBLISHING.value, 1), (Status.STALE.value, 2),
+    ):
+        for n in range(count):
+            _add_status(repo, status, n)
+
+    dashboard = build_dashboard_text(settings, repo)
+    assert "📥 صف پردازش: ۴" in dashboard
+    assert "📝 منتظر تأیید: ۱  ·  ✏️ در حال ویرایش: ۱" in dashboard
+    assert "📤 در نوبت انتشار: ۲  ·  ⏳ کهنه: ۲" in dashboard
+    assert "📥 صف:" not in dashboard
+    assert "بدون سقف روزانه" in dashboard and "سهمیه" not in dashboard
+
+    status = build_status_text(settings, repo)
+    assert "صف پردازش: ۴" in status and "بازنویسی‌شده ۱" in status
+    assert "منتظر تأیید: ۱" in status and "در حال ویرایش: ۱" in status
+    assert "در نوبت انتشار: ۲" in status and "تأییدشده ۱" in status and "در حال انتشار ۱" in status
+    assert "کهنه: ۲" in status
+    assert "سهمیه" not in status
+    assert "بدون سقف روزانه" in status
+    assert "سقف انتشار روزانه" not in status
+
+
+def test_published_today_uses_local_day_and_channel_publish_timestamp(repo, settings):
+    from app.ui import _published_today
+
+    now = 1_800_000_000
+    day_start = start_of_day_ts(now, settings.timezone)
+    for offset, expected in (
+        (day_start - 1, False),
+        (day_start, True),
+        (day_start + 1, True),
+        (day_start + 86400 - 1, True),
+        (day_start + 86400, False),
+    ):
+        item_id = insert_item(
+            repo,
+            url=f"https://example.com/pub-{offset}",
+            title=f"Published at {offset}",
+            published_at=day_start,
+            fetched_at=day_start,
+        )
+        repo.db.execute(
+            "UPDATE items SET status = 'published', channel_published_at = ? WHERE id = ?",
+            (offset, item_id),
+        )
+    # Non-published rows and published rows without a publish timestamp are excluded.
+    pending_id = _add_status(repo, Status.PENDING_REVIEW.value, 50)
+    repo.db.execute("UPDATE items SET channel_published_at = ? WHERE id = ?", (day_start + 10, pending_id))
+    unpublished_id = insert_item(
+        repo, url="https://example.com/pub-unpublished",
+        title="Published without timestamp", published_at=day_start, fetched_at=day_start,
+    )
+    repo.db.execute("UPDATE items SET status = 'published' WHERE id = ?", (unpublished_id,))
+
+    assert repo.count_published_today(day_start, day_start + 86400) == 3
+    assert _published_today(settings, repo, now) == 3
+
+
 @pytest.fixture
 def harness(repo, settings):
     s = dataclasses.replace(settings, admin_user_id=ADMIN_ID, channel_id="@testchannel", card_delay_seconds=0.0)
@@ -252,17 +355,34 @@ async def test_commands_pause_resume_status_start(harness):
 
     await dp.feed_update(bot, text_update(40, "/pause", message_id=910))
     assert repo.is_paused() is True
+    await dp.feed_update(bot, text_update(40, "/pause", message_id=910))
+    assert "همین حالا متوقف" in (session.calls_of(SendMessage)[-1].text or "")
     await dp.feed_update(bot, text_update(41, "/resume", message_id=911))
     assert repo.is_paused() is False
+    await dp.feed_update(bot, text_update(41, "/resume", message_id=911))
+    assert "همین حالا فعال" in (session.calls_of(SendMessage)[-1].text or "")
     await dp.feed_update(bot, text_update(42, "/start", message_id=912))
-    start_text = session.calls_of(SendMessage)[-1].text or ""
-    assert "دستورات" in start_text and "/test" in start_text and "/diag" in start_text
+    start_msg = session.calls_of(SendMessage)[-1]
+    start_text = start_msg.text or ""
+    assert "داشبورد مدیریت" in start_text and "▶️ <b>فعال</b>" in start_text
+    assert "منتظر تأیید" in start_text and "بدون سقف روزانه" in start_text
+    assert "سهمیه" not in start_text
+    start_callbacks = [
+        b.callback_data for row in start_msg.reply_markup.inline_keyboard for b in row
+    ]
+    for data in ("ui:pending:0", "ui:status", "ui:doctor", "ui:diag", "ui:test",
+                 "ui:src:list:all:0", "ui:toggle_pause", "ui:help", "ui:refresh"):
+        assert data in start_callbacks
+    await dp.feed_update(bot, text_update(42, "/menu", message_id=912))
+    assert "داشبورد مدیریت" in (session.calls_of(SendMessage)[-1].text or "")
+    await dp.feed_update(bot, text_update(42, "/help", message_id=912))
+    help_text = session.calls_of(SendMessage)[-1].text or ""
+    assert "دستورات سریع" in help_text and "/help" in help_text and "/test" in help_text
     await dp.feed_update(bot, text_update(43, "/status", message_id=913))
     status_text = session.calls_of(SendMessage)[-1].text or ""
-    assert "وضعیت سیستم" in status_text and "▶️ فعال" in status_text
-    assert "0/8" in status_text  # daily cap is shown as used/cap
-    for section in ("وضعیت", "صف", "امروز", "سلامت منابع", "مدل", "درخواست مدل"):
-        assert section in status_text
+    assert "داشبورد مدیریت" in status_text and "▶️ <b>فعال</b>" in status_text
+    assert "بدون سقف روزانه" in status_text and "سهمیه" not in status_text
+    assert "منتظر تأیید" in status_text
     # Plain text while nothing is being edited is ignored silently.
     before = len(session.calls)
     await dp.feed_update(bot, text_update(44, "سلام", message_id=914))
@@ -270,17 +390,17 @@ async def test_commands_pause_resume_status_start(harness):
 
 
 @pytest.mark.asyncio
-async def test_test_command_ignores_first_run_and_daily_cap_sends_card_and_approve_publishes(harness):
+async def test_test_command_ignores_first_run_and_sends_card_and_approve_publishes(harness):
     repo, dp, bot, session, sender, settings, llm, ctx = (
         harness[k] for k in ("repo", "dp", "bot", "session", "sender", "settings", "llm", "ctx")
     )
     now = now_ts()
     repo.set_setting("installed_at", str(now))
-    # Fill the non-urgent daily cap so /test must bypass it.
-    for i in range(8):
+    # Many items already waiting for review today must not block /test (no daily cap).
+    for i in range(20):
         make_review_item(repo, 100 + i)
     day_start = start_of_day_ts(now, settings.timezone)
-    assert repo.count_today_in_review_or_published(day_start, day_start + 86400) == 8
+    assert repo.count_published_today(day_start, day_start + 86400) == 0
 
     src = SourceConfig(id="src1", name="Source One", url="https://s1.test/feed", weight=0.9)
     old_published = now - 30 * 86400  # older than installed_at: normal collector would skip it
@@ -410,3 +530,120 @@ async def test_non_admin_cannot_run_test_or_diag(harness):
     await dp.feed_update(bot, text_update(70, "/test", user=STRANGER, message_id=970))
     await dp.feed_update(bot, text_update(71, "/diag", user=STRANGER, message_id=971))
     assert len(session.calls) == before
+
+
+def _callbacks(markup) -> list[str]:
+    return [b.callback_data for row in markup.inline_keyboard for b in row]
+
+
+@pytest.mark.asyncio
+async def test_dashboard_navigation_pending_and_approve(harness):
+    repo, dp, bot, session, sender = (harness[k] for k in ("repo", "dp", "bot", "session", "sender"))
+    item_id = make_review_item(repo, 50)
+
+    await dp.feed_update(bot, text_update(100, "/start", message_id=1000))
+    dash = session.calls_of(SendMessage)[-1]
+    assert "داشبورد مدیریت" in (dash.text or "")
+    assert "ui:pending:0" in _callbacks(dash.reply_markup)
+
+    await dp.feed_update(bot, callback_update(101, "ui:pending:0", message_id=5001))
+    pending_edit = session.calls_of(EditMessageText)[-1]
+    assert "منتظر تأیید" in (pending_edit.text or "")
+    assert f"ui:item:{item_id}" in _callbacks(pending_edit.reply_markup)
+
+    await dp.feed_update(bot, callback_update(102, f"ui:item:{item_id}", message_id=5001))
+    detail_edit = session.calls_of(EditMessageText)[-1]
+    assert "عنوان خبر 50" in (detail_edit.text or "")
+    detail_callbacks = _callbacks(detail_edit.reply_markup)
+    assert f"ui:act:approve:{item_id}:1" in detail_callbacks
+    assert f"ui:act:edit:{item_id}:1" in detail_callbacks
+    assert "ui:home" in detail_callbacks
+
+    await dp.feed_update(bot, callback_update(103, f"ui:act:approve:{item_id}:1", message_id=5001))
+    assert repo.get_item(item_id)["status"] == Status.PUBLISHED.value
+    assert sender.calls == [(item_id, "text")]
+    result_edit = session.calls_of(EditMessageText)[-1]
+    assert "منتشر شد در کانال" in (result_edit.text or "")
+    result_callbacks = _callbacks(result_edit.reply_markup)
+    assert "ui:pending:0" in result_callbacks and "ui:home" in result_callbacks
+    # The original review card is also finalized (no stale buttons left behind).
+    card_edits = [e for e in session.calls_of(EditMessageText) if int(e.message_id or 0) == 500]
+    assert card_edits and "✅ منتشر شد در کانال" in (card_edits[-1].text or "")
+    assert card_edits[-1].reply_markup is None
+
+
+@pytest.mark.asyncio
+async def test_dashboard_edit_rewrite_and_pause_toggle(harness):
+    repo, dp, bot, session = (harness[k] for k in ("repo", "dp", "bot", "session"))
+    item_id = make_review_item(repo, 51)
+
+    await dp.feed_update(bot, text_update(110, "/menu", message_id=1100))
+    await dp.feed_update(bot, callback_update(111, f"ui:item:{item_id}", message_id=5001))
+    await dp.feed_update(bot, callback_update(112, f"ui:act:edit:{item_id}:1", message_id=5001))
+    assert repo.get_item(item_id)["status"] == Status.EDITING.value
+    edit_view = session.calls_of(EditMessageText)[-1]
+    assert "در حال ویرایش" in (edit_view.text or "")
+    assert f"ui:edit_cancel:{item_id}" in _callbacks(edit_view.reply_markup)
+
+    await dp.feed_update(bot, text_update(113, "متن تازهٔ کامل برای خبر آزمایشی داشبورد.", message_id=1101))
+    item = repo.get_item(item_id)
+    assert item["status"] == Status.PENDING_REVIEW.value and item["version"] == 2
+    dash_edit = session.calls_of(EditMessageText)[-1]
+    assert "متن تازهٔ کامل" in (dash_edit.text or "")
+    assert f"ui:act:approve:{item_id}:2" in _callbacks(dash_edit.reply_markup)
+
+    await dp.feed_update(bot, callback_update(114, f"ui:act:rewrite:{item_id}:2", message_id=5001))
+    item = repo.get_item(item_id)
+    assert item["version"] == 3 and item["status"] == Status.PENDING_REVIEW.value
+    rewritten_view = session.calls_of(EditMessageText)[-1]
+    assert f"ui:act:approve:{item_id}:3" in _callbacks(rewritten_view.reply_markup)
+
+    await dp.feed_update(bot, callback_update(115, "ui:toggle_pause", message_id=5001))
+    assert repo.is_paused() is True
+    home = session.calls_of(EditMessageText)[-1]
+    assert "⏸ <b>متوقف</b>" in (home.text or "")
+    assert "▶️ ادامهٔ ربات" in [b.text for row in home.reply_markup.inline_keyboard for b in row]
+    await dp.feed_update(bot, callback_update(116, "ui:toggle_pause", message_id=5001))
+    assert repo.is_paused() is False
+    home2 = session.calls_of(EditMessageText)[-1]
+    assert "▶️ <b>فعال</b>" in (home2.text or "")
+
+
+@pytest.mark.asyncio
+async def test_dashboard_views_reject_and_edit_cancel(harness):
+    repo, dp, bot, session = (harness[k] for k in ("repo", "dp", "bot", "session"))
+    item_id = make_review_item(repo, 60)
+    await dp.feed_update(bot, text_update(120, "/start", message_id=1200))
+
+    for idx, (data, expected) in enumerate([
+        ("ui:status", "وضعیت کامل"),
+        ("ui:diag", "آمار و خطاها"),
+        ("ui:diag_full", "گزارش تشخیصی"),
+        ("ui:help", "راهنمای ربات"),
+        ("ui:refresh", "داشبورد مدیریت"),
+    ]):
+        await dp.feed_update(bot, callback_update(121 + idx, data, message_id=5001))
+        edit = session.calls_of(EditMessageText)[-1]
+        assert expected in (edit.text or "")
+        assert edit.reply_markup is not None
+
+    # Reject from the dashboard detail view -> removed from pending list and card finalized.
+    await dp.feed_update(bot, callback_update(130, f"ui:item:{item_id}", message_id=5001))
+    await dp.feed_update(bot, callback_update(131, f"ui:act:reject:{item_id}:1", message_id=5001))
+    assert repo.get_item(item_id)["status"] == Status.REJECTED.value
+    pending_edit = session.calls_of(EditMessageText)[-1]
+    assert "منتظر تأیید" in (pending_edit.text or "")
+    card_edits = [e for e in session.calls_of(EditMessageText) if int(e.message_id or 0) == 500]
+    assert card_edits and "رد شد" in (card_edits[-1].text or "") and card_edits[-1].reply_markup is None
+
+    # Start editing from dashboard then cancel it -> item returns to pending review with buttons.
+    item2 = make_review_item(repo, 61)
+    await dp.feed_update(bot, callback_update(132, "ui:pending:0", message_id=5001))
+    await dp.feed_update(bot, callback_update(133, f"ui:item:{item2}", message_id=5001))
+    await dp.feed_update(bot, callback_update(134, f"ui:act:edit:{item2}:1", message_id=5001))
+    assert repo.get_item(item2)["status"] == Status.EDITING.value
+    await dp.feed_update(bot, callback_update(135, f"ui:edit_cancel:{item2}", message_id=5001))
+    assert repo.get_item(item2)["status"] == Status.PENDING_REVIEW.value
+    restored = session.calls_of(EditMessageText)[-1]
+    assert "عنوان خبر 61" in (restored.text or "")
+    assert f"ui:act:approve:{item2}:1" in _callbacks(restored.reply_markup)

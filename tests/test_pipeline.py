@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import json
 
+import httpx
 import pytest
 
 import app.pipeline as pipeline_mod
@@ -14,7 +15,7 @@ from app.sources import FeedItem
 from app.timeutil import now_ts
 from conftest import insert_item, make_draft
 
-REWRITE_BODY = " ".join(["این یک خبر آزمایشی دربارهٔ فناوری است که امروز منتشر شد."] * 15)
+REWRITE_BODY = " ".join(["این یک خبر آزمایشی دربارهٔ فناوری است که امروز منتشر شد."] * 8)
 
 
 def _dummy_target() -> LLMTarget:
@@ -143,7 +144,7 @@ async def test_collector_records_source_failure_and_keeps_going(repo, settings, 
 
 
 @pytest.mark.asyncio
-async def test_processor_scores_batch_in_one_request_and_enforces_cap_with_urgent_exempt(repo, settings):
+async def test_processor_scores_batch_in_one_request_without_daily_cap(repo, settings):
     now = now_ts()
     repo.set_setting("installed_at", str(now - 86400))
     ids = []
@@ -153,7 +154,8 @@ async def test_processor_scores_batch_in_one_request_and_enforces_cap_with_urgen
         ids.append(item_id)
     # ids[0] is low score, ids[1] is urgent, the rest score 8.
     llm = FakeLLM(scores={ids[0]: (2.5, False), ids[1]: (9.5, True)}, default_score=(8.0, False))
-    test_settings = dataclasses.replace(settings, rewrite_per_cycle=20, score_batch_size=8, daily_cap=8)
+    test_settings = dataclasses.replace(settings, rewrite_per_cycle=20, score_batch_size=8)
+    assert not hasattr(test_settings, "daily_cap")
     notified: list[int] = []
 
     async def notify(item_id: int) -> bool:
@@ -169,14 +171,14 @@ async def test_processor_scores_batch_in_one_request_and_enforces_cap_with_urgen
     assert report.llm_errors == 0
     # 11 items / batch size 8 -> exactly 2 scoring requests (batched, not one per item).
     assert llm.calls.count("scoring") == 2
-    # 1 urgent (exempt from cap) + 8 non-urgent (daily cap) = 9 rewritten.
-    assert report.rewritten == 9
-    assert len(notified) == 9
+    # No daily cap: all 10 above-threshold items are rewritten (including the urgent one).
+    assert report.rewritten == 10
+    assert len(notified) == 10
     statuses = repo.counts_by_status()
-    assert statuses[Status.PENDING_REVIEW.value] == 9
-    assert statuses[Status.SCORED.value] == 1  # one non-urgent left over the daily cap
+    assert statuses[Status.PENDING_REVIEW.value] == 10
+    assert statuses.get(Status.SCORED.value, 0) == 0
     assert statuses[Status.REJECTED.value] == 1
-    assert ids[1] in notified  # urgent item was selected
+    assert ids[1] in notified
     assert ids[0] not in notified
     item = repo.get_item(ids[1])
     assert item["urgent"] == 1 and item["status"] == Status.PENDING_REVIEW.value
@@ -185,7 +187,7 @@ async def test_processor_scores_batch_in_one_request_and_enforces_cap_with_urgen
     versions = repo.db.query_all("SELECT * FROM item_versions WHERE item_id=?", (ids[1],))
     assert len(versions) == 1 and versions[0]["origin"] == "rewrite"
 
-    # Next cycle: cap is full (8 non-urgent in review today), so the last item must wait.
+    # Next cycle: nothing left to score/rewrite; existing pending reviews never block.
     llm.calls.clear()
     notified.clear()
     report2 = await processor.process_cycle()
@@ -237,3 +239,30 @@ async def test_llm_failure_never_crashes_processor_and_item_is_eventually_failed
     report2 = await processor.process_cycle()
     assert report2.llm_errors == 0 and report2.rewritten == 0
     assert repo.get_item(item_id)["attempts"] == 1
+
+
+@pytest.mark.asyncio
+async def test_processor_does_not_download_images_before_admin_approval(repo, settings):
+    now = now_ts()
+    item_id = insert_item(
+        repo, url="https://example.com/with-image", title="OpenAI image story",
+        published_at=now - 300, fetched_at=now, image_url="https://news.test/pic.jpg",
+    )
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        return httpx.Response(200, content=b"\xff\xd8\xff\xe0fake-jpeg")
+
+    async def notify(item_id: int) -> bool:
+        repo.mark_review_sent(item_id, 123, 700 + item_id, now=now)
+        return True
+
+    test_settings = dataclasses.replace(settings, rewrite_per_cycle=1, images_enabled=True)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        processor = Processor(repo, test_settings, FakeLLM(), client=client, notify_review=notify)
+        report = await processor.process_cycle()
+
+    assert report.rewritten == 1
+    assert repo.get_item(item_id)["status"] == Status.PENDING_REVIEW.value
+    assert requested == []

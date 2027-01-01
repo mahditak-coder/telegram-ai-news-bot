@@ -5,6 +5,7 @@
 
 app:
   name: "DigiVerce AI News"
+  channel_handle: "@DigiVerc"       # public post footer signature (no source names in public posts)
   timezone: "Asia/Tehran"          # can be overridden by TIMEZONE in .env
   db_path: "data/bot.sqlite3"
   log_dir: "logs"
@@ -85,9 +86,12 @@ llm:
 
 # ---------------------------------------------------------------------------
 # Collection & processing
+# There is NO global daily publication cap/quota. Load is managed by
+# per-source intervals, timeouts, bounded concurrency and rewrite_per_cycle.
 # ---------------------------------------------------------------------------
 collection:
-  interval_minutes: 12             # 10-15 recommended
+  interval_minutes: 12             # baseline scheduler interval (10-15 recommended)
+  concurrency: 6                   # max simultaneous source fetches
   request_timeout_seconds: 25
   max_age_hours: 48                # ignore feed items older than this (except first-run rule)
   max_summary_chars: 1400          # only title + summary + link are read from feeds
@@ -97,9 +101,7 @@ processing:
   interval_minutes: 2
   score_batch_size: 8              # items per single scoring LLM request
   score_batches_per_cycle: 3       # max scoring requests per 2-minute cycle
-  rewrite_per_cycle: 2             # rewritten items per processing cycle
-  daily_cap: 8                     # 7-10 recommended
-  urgent_breaks_cap: true          # urgent items are exempt from the daily cap
+  rewrite_per_cycle: 2             # rewritten items per processing cycle (queue rate limit, not a daily cap)
   stale_after_hours: 12            # older unprocessed items become "stale" / low priority
   min_score: 4.0                   # below this -> rejected as low_score
   max_attempts: 4                  # LLM/pipeline attempts before marking failed
@@ -111,6 +113,8 @@ dedup:
 
 review:
   card_delay_seconds: 1.2
+  retry_base_seconds: 30            # exponential backoff when sending review cards fails
+  retry_max_seconds: 600
   photo_caption_limit: 1024
   text_limit: 4096
 
@@ -128,7 +132,7 @@ maintenance:
 images:
   enabled: true                    # download original feed image if present
   download_timeout_seconds: 20
-  max_bytes: 9000000
+  max_bytes: 5000000
   og_image:
     # For important items without any feed image, fetch the article page and use og:image.
     enabled: true
@@ -146,10 +150,20 @@ images:
     label: "🤖 تصویر ساخته‌شده با هوش مصنوعی"
 
 # ---------------------------------------------------------------------------
-# Sources. weight is a trust score 0..1.
-# - weight >= unverified_below  -> trusted
-# - weight <  unverified_below  -> published with "تأییدنشده" label, or dropped
-#   if drop_low_trust=true.
+# Sources — single source of truth (config.yaml). DB `sources` is a runtime
+# health/history mirror and is never used to delete historical rows.
+#
+# Fields:
+# - weight: trust score 0..1 (>= unverified_below = trusted; community posts
+#   and low-trust items are always flagged/labelled as unverified).
+# - source_type: official | release | specialist | media | community | aggregator
+#   (used for primary-source selection and scoring; see SOURCE_TYPE_RANK).
+# - editorial_priority: 1..5 separate from trust weight.
+# - fetch_method: rss | atom | github_releases | json_api | html
+#   Unsupported methods (e.g. html_custom/api_auth) can NEVER be enabled.
+# - interval_minutes: per-source scheduling (0 = every collection cycle).
+# - timeout_seconds: per-source timeout override (0 = global timeout).
+# - enabled: admin-controlled; adding a URL never auto-enables it.
 # include_keywords (optional): item title/summary must contain at least one
 #   (used for general news feeds such as IRNA/ISNA to keep only tech news).
 # ---------------------------------------------------------------------------
@@ -158,180 +172,1366 @@ sources:
   drop_low_trust: false
 
   list:
-    # ---------------- World: AI labs & tech press ----------------
-    - id: techcrunch
-      name: "TechCrunch"
-      url: "https://techcrunch.com/feed/"
+    - id: techcrunch_ai
+      name: TechCrunch AI
+      url: https://techcrunch.com/category/artificial-intelligence/feed/
       category: world
       language: en
-      weight: 0.9
+      weight: 0.86
       enabled: true
-
-    - id: theverge
-      name: "The Verge"
-      url: "https://www.theverge.com/rss/index.xml"
+      source_type: media
+      editorial_priority: 3
+      topics:
+      - ai
+      - startups
+      - industry
+      platform: TechCrunch
+      fetch_method: rss
+      interval_minutes: 15
+    - id: verge_ai
+      name: The Verge AI
+      url: https://www.theverge.com/rss/ai-artificial-intelligence/index.xml
       category: world
       language: en
-      weight: 0.9
+      weight: 0.86
       enabled: true
-
-    - id: arstechnica
-      name: "Ars Technica"
-      url: "https://feeds.arstechnica.com/arstechnica/index"
+      source_type: media
+      editorial_priority: 3
+      topics:
+      - ai
+      - products
+      - consumer_tech
+      platform: The Verge
+      fetch_method: rss
+      interval_minutes: 15
+    - id: arstechnica_ai
+      name: Ars Technica AI
+      url: https://arstechnica.com/ai/feed/
       category: world
       language: en
-      weight: 0.9
+      weight: 0.86
       enabled: true
-
-    - id: venturebeat
-      name: "VentureBeat"
-      # Direct feed is behind a bot-check from Termux; Google News search feed is reliable.
-      url: "https://news.google.com/rss/search?q=site:venturebeat.com+AI+when:7d&hl=en-US&gl=US&ceid=US:en"
+      source_type: media
+      editorial_priority: 3
+      topics:
+      - ai
+      - research
+      - security
+      platform: Ars Technica
+      fetch_method: rss
+      interval_minutes: 15
+    - id: wired_ai
+      name: WIRED AI
+      url: https://www.wired.com/feed/tag/ai/latest/rss
       category: world
       language: en
       weight: 0.85
       enabled: true
-
-    - id: mittr
-      name: "MIT Technology Review"
-      url: "https://www.technologyreview.com/feed/"
+      source_type: media
+      editorial_priority: 3
+      topics:
+      - ai
+      - culture
+      - policy
+      platform: WIRED
+      fetch_method: rss
+      interval_minutes: 20
+    - id: the_decoder
+      name: The Decoder
+      url: https://the-decoder.com/feed/
       category: world
+      language: en
+      weight: 0.84
+      enabled: true
+      source_type: specialist
+      editorial_priority: 3
+      topics:
+      - ai
+      - models
+      - industry
+      platform: The Decoder
+      fetch_method: rss
+      interval_minutes: 15
+    - id: marktechpost
+      name: MarkTechPost
+      url: https://www.marktechpost.com/feed/
+      category: world
+      language: en
+      weight: 0.78
+      enabled: true
+      source_type: specialist
+      editorial_priority: 3
+      topics:
+      - ai
+      - research
+      - tutorials
+      platform: MarkTechPost
+      fetch_method: rss
+      interval_minutes: 20
+    - id: mittr_ai
+      name: MIT Technology Review AI
+      url: https://www.technologyreview.com/topic/artificial-intelligence/feed
+      category: world
+      language: en
+      weight: 0.88
+      enabled: true
+      source_type: specialist
+      editorial_priority: 4
+      topics:
+      - ai
+      - research
+      - policy
+      platform: MIT Technology Review
+      fetch_method: rss
+      interval_minutes: 30
+    - id: hackernews
+      name: Hacker News
+      url: https://news.ycombinator.com/rss
+      category: world
+      language: en
+      weight: 0.62
+      enabled: true
+      source_type: community
+      editorial_priority: 2
+      topics:
+      - dev
+      - startups
+      - community
+      platform: Hacker News
+      fetch_method: rss
+      interval_minutes: 15
+      notes: User-submitted links; needs trusted corroboration before being treated as fact.
+    - id: github_trending
+      name: GitHub Trending
+      url: https://github.com/trending
+      category: open_source
+      language: en
+      weight: 0.72
+      enabled: true
+      source_type: aggregator
+      editorial_priority: 2
+      topics:
+      - open_source
+      - github
+      - trending
+      platform: GitHub
+      fetch_method: html
+      interval_minutes: 60
+      timeout_seconds: 30
+      options:
+        mode: github_trending
+        undated_as_now: true
+        max_items: 30
+    - id: producthunt
+      name: Product Hunt
+      url: https://www.producthunt.com/feed?category=artificial-intelligence
+      category: world
+      language: en
+      weight: 0.6
+      enabled: true
+      source_type: community
+      editorial_priority: 1
+      topics:
+      - ai
+      - products
+      - launches
+      platform: Product Hunt
+      fetch_method: rss
+      interval_minutes: 20
+      notes: User-submitted product launches; treat claims as unverified.
+    - id: huggingface_blog
+      name: Hugging Face Blog
+      url: https://huggingface.co/blog/feed.xml
+      category: research
+      language: en
+      weight: 0.86
+      enabled: true
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - open_source
+      - models
+      - research
+      platform: Hugging Face
+      fetch_method: rss
+      interval_minutes: 30
+    - id: havoptic
+      name: Havoptic
+      url: https://www.havoptic.com/feed.xml
+      category: world
+      language: en
+      weight: 0.78
+      enabled: true
+      source_type: specialist
+      editorial_priority: 3
+      topics:
+      - ai
+      - tools
+      - changelog
+      platform: Havoptic
+      fetch_method: rss
+      interval_minutes: 20
+    - id: openai_news
+      name: OpenAI News
+      url: https://openai.com/news/rss.xml
+      category: world
+      language: en
+      weight: 0.95
+      enabled: true
+      source_type: official
+      editorial_priority: 5
+      topics:
+      - ai
+      - models
+      - products
+      platform: OpenAI
+      fetch_method: rss
+      interval_minutes: 30
+    - id: google_ai
+      name: Google AI Blog
+      url: https://blog.google/technology/ai/rss/
+      category: world
+      language: en
+      weight: 0.94
+      enabled: true
+      source_type: official
+      editorial_priority: 5
+      topics:
+      - ai
+      - models
+      - research
+      platform: Google
+      fetch_method: rss
+      interval_minutes: 30
+    - id: google_deepmind
+      name: Google DeepMind Blog
+      url: https://deepmind.google/blog/rss.xml
+      category: research
       language: en
       weight: 0.92
       enabled: true
-
-    - id: openai
-      name: "OpenAI Blog"
-      url: "https://openai.com/news/rss.xml"
+      source_type: official
+      editorial_priority: 5
+      topics:
+      - ai
+      - research
+      - models
+      platform: DeepMind
+      fetch_method: rss
+      interval_minutes: 30
+    - id: nvidia_dev
+      name: NVIDIA Developer Blog
+      url: https://developer.nvidia.com/blog/feed/
+      category: dev
+      language: en
+      weight: 0.86
+      enabled: true
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - ai
+      - gpu
+      - dev
+      platform: NVIDIA
+      fetch_method: rss
+      interval_minutes: 30
+    - id: together_ai
+      name: Together AI Blog
+      url: https://www.together.ai/blog/rss.xml
+      category: dev
+      language: en
+      weight: 0.82
+      enabled: true
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - ai
+      - inference
+      - open_source
+      platform: Together AI
+      fetch_method: rss
+      interval_minutes: 30
+    - id: hf_daily_papers
+      name: Hugging Face Daily Papers
+      url: https://huggingface.co/api/daily_papers
+      category: research
+      language: en
+      weight: 0.82
+      enabled: true
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - research
+      - papers
+      - ai
+      platform: Hugging Face
+      fetch_method: json_api
+      interval_minutes: 60
+      timeout_seconds: 30
+      options:
+        allowed_domains:
+        - huggingface.co
+        title_field: title
+        url_field: paper.id
+        url_template: https://huggingface.co/papers/{value}
+        date_field: publishedAt
+        summary_field: summary
+        max_items: 50
+    - id: infoq_ai
+      name: InfoQ AI/ML
+      url: https://feed.infoq.com/ai-ml-data-eng/
       category: world
       language: en
-      weight: 0.95
+      weight: 0.76
       enabled: true
-
-    - id: googleai
-      name: "Google AI Blog"
-      url: "https://blog.google/technology/ai/rss/"
+      source_type: specialist
+      editorial_priority: 3
+      topics:
+      - ai
+      - engineering
+      - architecture
+      platform: InfoQ
+      fetch_method: rss
+      interval_minutes: 30
+    - id: simonwillison
+      name: Simon Willison's Weblog
+      url: https://simonwillison.net/atom/everything/
       category: world
       language: en
-      weight: 0.95
+      weight: 0.8
       enabled: true
-
-    - id: microsoft
-      name: "Microsoft Blog"
-      url: "https://blogs.microsoft.com/feed/"
-      category: world
+      source_type: specialist
+      editorial_priority: 3
+      topics:
+      - ai
+      - llm
+      - open_source
+      platform: Simon Willison
+      fetch_method: atom
+      interval_minutes: 20
+    - id: latent_space
+      name: Latent Space
+      url: https://www.latent.space/feed
+      category: research
+      language: en
+      weight: 0.76
+      enabled: true
+      source_type: specialist
+      editorial_priority: 3
+      topics:
+      - ai
+      - engineering
+      - podcast
+      platform: Latent Space
+      fetch_method: rss
+      interval_minutes: 30
+    - id: openai_codex
+      name: OpenAI Codex Releases
+      url: https://github.com/openai/codex/releases.atom
+      category: coding
       language: en
       weight: 0.9
       enabled: true
-
-    - id: anthropic
-      name: "Anthropic News"
-      # Anthropic has no working public RSS; use Google News search feed.
-      url: "https://news.google.com/rss/search?q=Anthropic+when:7d&hl=en-US&gl=US&ceid=US:en"
-      category: world
-      language: en
-      weight: 0.95
-      enabled: true
-
-    - id: meta
-      name: "Meta Newsroom"
-      url: "https://about.fb.com/news/feed/"
-      category: world
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - coding
+      - agents
+      - open_source
+      platform: GitHub
+      fetch_method: github_releases
+      interval_minutes: 30
+    - id: claude_code
+      name: Claude Code Releases
+      url: https://github.com/anthropics/claude-code/releases.atom
+      category: coding
       language: en
       weight: 0.9
       enabled: true
-
-    # ---------------- Iran ----------------
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - coding
+      - agents
+      - cli
+      platform: GitHub
+      fetch_method: github_releases
+      interval_minutes: 30
+    - id: cursor_changelog
+      name: Cursor Changelog
+      url: https://cursor.com/changelog/rss.xml
+      category: coding
+      language: en
+      weight: 0.86
+      enabled: true
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - coding
+      - ide
+      - agents
+      platform: Cursor
+      fetch_method: rss
+      interval_minutes: 30
+    - id: gemini_cli
+      name: Gemini CLI Releases
+      url: https://github.com/google-gemini/gemini-cli/releases.atom
+      category: coding
+      language: en
+      weight: 0.88
+      enabled: true
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - coding
+      - agents
+      - cli
+      platform: GitHub
+      fetch_method: github_releases
+      interval_minutes: 30
+    - id: opencode
+      name: OpenCode Releases
+      url: https://github.com/anomalyco/opencode/releases.atom
+      category: coding
+      language: en
+      weight: 0.86
+      enabled: true
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - coding
+      - agents
+      - cli
+      platform: GitHub
+      fetch_method: github_releases
+      interval_minutes: 30
+    - id: copilot_changelog
+      name: GitHub Copilot Changelog
+      url: https://github.blog/changelog/label/copilot/feed/
+      category: coding
+      language: en
+      weight: 0.86
+      enabled: true
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - coding
+      - copilot
+      - agents
+      platform: GitHub
+      fetch_method: rss
+      interval_minutes: 30
+    - id: cline
+      name: Cline Releases
+      url: https://github.com/cline/cline/releases.atom
+      category: coding
+      language: en
+      weight: 0.82
+      enabled: true
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - coding
+      - agents
+      - vscode
+      platform: GitHub
+      fetch_method: github_releases
+      interval_minutes: 30
+    - id: openhands
+      name: OpenHands Releases
+      url: https://github.com/All-Hands-AI/OpenHands/releases.atom
+      category: coding
+      language: en
+      weight: 0.82
+      enabled: true
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - coding
+      - agents
+      - open_source
+      platform: GitHub
+      fetch_method: github_releases
+      interval_minutes: 30
+    - id: vs_code_updates
+      name: Visual Studio Code Updates
+      url: https://code.visualstudio.com/feed.xml
+      category: coding
+      language: en
+      weight: 0.85
+      enabled: true
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - coding
+      - editor
+      - ide
+      platform: Visual Studio Code
+      fetch_method: atom
+      interval_minutes: 30
+    - id: lovable_blog
+      name: Lovable Blog
+      url: https://lovable.dev/blog/rss.xml
+      category: coding
+      language: en
+      weight: 0.8
+      enabled: true
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - coding
+      - app_builder
+      - ai
+      platform: Lovable
+      fetch_method: rss
+      interval_minutes: 30
+    - id: n8n_releases
+      name: n8n Releases
+      url: https://github.com/n8n-io/n8n/releases.atom
+      category: open_source
+      language: en
+      weight: 0.8
+      enabled: true
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - automation
+      - workflow
+      - open_source
+      platform: GitHub
+      fetch_method: github_releases
+      interval_minutes: 30
+    - id: n8n_blog
+      name: n8n Blog
+      url: https://blog.n8n.io/rss/
+      category: open_source
+      language: en
+      weight: 0.76
+      enabled: true
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - automation
+      - workflow
+      - tutorials
+      platform: n8n
+      fetch_method: rss
+      interval_minutes: 60
+    - id: ollama_releases
+      name: Ollama Releases
+      url: https://github.com/ollama/ollama/releases.atom
+      category: open_source
+      language: en
+      weight: 0.82
+      enabled: true
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - llm
+      - local_ai
+      - open_source
+      platform: GitHub
+      fetch_method: github_releases
+      interval_minutes: 30
+    - id: comfyui_releases
+      name: ComfyUI Releases
+      url: https://github.com/comfyanonymous/ComfyUI/releases.atom
+      category: audio_video
+      language: en
+      weight: 0.8
+      enabled: true
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - image
+      - video
+      - open_source
+      platform: GitHub
+      fetch_method: github_releases
+      interval_minutes: 30
+    - id: langchain_releases
+      name: LangChain Releases
+      url: https://github.com/langchain-ai/langchain/releases.atom
+      category: open_source
+      language: en
+      weight: 0.78
+      enabled: true
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - agents
+      - llm
+      - open_source
+      platform: GitHub
+      fetch_method: github_releases
+      interval_minutes: 30
+    - id: crewai_releases
+      name: CrewAI Releases
+      url: https://github.com/crewAIInc/crewAI/releases.atom
+      category: open_source
+      language: en
+      weight: 0.78
+      enabled: true
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - agents
+      - automation
+      - open_source
+      platform: GitHub
+      fetch_method: github_releases
+      interval_minutes: 30
+    - id: dify_releases
+      name: Dify Releases
+      url: https://github.com/langgenius/dify/releases.atom
+      category: open_source
+      language: en
+      weight: 0.78
+      enabled: true
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - agents
+      - app_builder
+      - open_source
+      platform: GitHub
+      fetch_method: github_releases
+      interval_minutes: 30
+    - id: openwebui_releases
+      name: Open WebUI Releases
+      url: https://github.com/open-webui/open-webui/releases.atom
+      category: open_source
+      language: en
+      weight: 0.78
+      enabled: true
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - llm
+      - ui
+      - open_source
+      platform: GitHub
+      fetch_method: github_releases
+      interval_minutes: 30
+    - id: github_changelog
+      name: GitHub Changelog
+      url: https://github.blog/changelog/feed/
+      category: dev
+      language: en
+      weight: 0.86
+      enabled: true
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - github
+      - dev
+      - security
+      platform: GitHub
+      fetch_method: rss
+      interval_minutes: 30
+    - id: vercel_changelog
+      name: Vercel Changelog
+      url: https://vercel.com/changelog/rss.xml
+      category: dev
+      language: en
+      weight: 0.82
+      enabled: true
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - hosting
+      - deploy
+      - web
+      platform: Vercel
+      fetch_method: atom
+      interval_minutes: 30
+    - id: nextjs_releases
+      name: Next.js Releases
+      url: https://github.com/vercel/next.js/releases.atom
+      category: dev
+      language: en
+      weight: 0.8
+      enabled: true
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - web
+      - framework
+      - open_source
+      platform: GitHub
+      fetch_method: github_releases
+      interval_minutes: 30
+    - id: playwright_releases
+      name: Playwright Releases
+      url: https://github.com/microsoft/playwright/releases.atom
+      category: dev
+      language: en
+      weight: 0.78
+      enabled: true
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - testing
+      - browser
+      - open_source
+      platform: GitHub
+      fetch_method: github_releases
+      interval_minutes: 60
+    - id: supabase_blog
+      name: Supabase Blog
+      url: https://supabase.com/blog/rss.xml
+      category: dev
+      language: en
+      weight: 0.8
+      enabled: true
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - database
+      - backend
+      - open_source
+      platform: Supabase
+      fetch_method: rss
+      interval_minutes: 60
+    - id: cloudflare_blog
+      name: Cloudflare Blog
+      url: https://blog.cloudflare.com/rss/
+      category: dev
+      language: en
+      weight: 0.82
+      enabled: true
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - hosting
+      - security
+      - network
+      platform: Cloudflare
+      fetch_method: rss
+      interval_minutes: 60
+    - id: docker_blog
+      name: Docker Blog
+      url: https://www.docker.com/blog/feed/
+      category: dev
+      language: en
+      weight: 0.78
+      enabled: true
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - containers
+      - devops
+      - dev
+      platform: Docker
+      fetch_method: rss
+      interval_minutes: 60
+    - id: prisma_blog
+      name: Prisma Blog
+      url: https://www.prisma.io/blog/rss.xml
+      category: dev
+      language: en
+      weight: 0.76
+      enabled: true
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - database
+      - orm
+      - dev
+      platform: Prisma
+      fetch_method: rss
+      interval_minutes: 60
+    - id: figma_blog
+      name: Figma Blog
+      url: https://www.figma.com/blog/feed/atom.xml
+      category: design
+      language: en
+      weight: 0.84
+      enabled: true
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - design
+      - ui_ux
+      - collaboration
+      platform: Figma
+      fetch_method: atom
+      interval_minutes: 60
+    - id: webflow_blog
+      name: Webflow Blog
+      url: https://webflow.com/blog/rss.xml
+      category: design
+      language: en
+      weight: 0.76
+      enabled: true
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - website
+      - cms
+      - design
+      platform: Webflow
+      fetch_method: rss
+      interval_minutes: 60
+    - id: wordpress_news
+      name: WordPress News
+      url: https://wordpress.org/news/feed/
+      category: design
+      language: en
+      weight: 0.78
+      enabled: true
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - cms
+      - website
+      - plugins
+      platform: WordPress
+      fetch_method: rss
+      interval_minutes: 60
+    - id: shopify_changelog
+      name: Shopify Changelog
+      url: https://changelog.shopify.com/feed.xml
+      category: design
+      language: en
+      weight: 0.82
+      enabled: true
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - ecommerce
+      - store
+      - api
+      platform: Shopify
+      fetch_method: rss
+      interval_minutes: 60
+    - id: woocommerce_blog
+      name: WooCommerce Blog
+      url: https://woocommerce.com/blog/feed/
+      category: design
+      language: en
+      weight: 0.76
+      enabled: true
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - ecommerce
+      - wordpress
+      - plugins
+      platform: WooCommerce
+      fetch_method: rss
+      interval_minutes: 60
+    - id: smashing
+      name: Smashing Magazine
+      url: https://www.smashingmagazine.com/feed/
+      category: design
+      language: en
+      weight: 0.78
+      enabled: true
+      source_type: specialist
+      editorial_priority: 3
+      topics:
+      - design
+      - frontend
+      - ui_ux
+      platform: Smashing Magazine
+      fetch_method: rss
+      interval_minutes: 60
+    - id: android_devs
+      name: Android Developers Blog
+      url: https://android-developers.googleblog.com/feeds/posts/default?alt=rss
+      category: mobile
+      language: en
+      weight: 0.85
+      enabled: true
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - mobile
+      - android
+      - dev
+      platform: Android
+      fetch_method: rss
+      interval_minutes: 60
+    - id: apple_dev_news
+      name: Apple Developer News
+      url: https://developer.apple.com/news/rss/news.rss
+      category: mobile
+      language: en
+      weight: 0.84
+      enabled: true
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - mobile
+      - ios
+      - dev
+      platform: Apple
+      fetch_method: rss
+      interval_minutes: 60
+    - id: reactnative_blog
+      name: React Native Blog
+      url: https://reactnative.dev/blog/rss.xml
+      category: mobile
+      language: en
+      weight: 0.74
+      enabled: true
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - mobile
+      - react_native
+      - open_source
+      platform: React Native
+      fetch_method: rss
+      interval_minutes: 60
+    - id: expo_blog
+      name: Expo Blog
+      url: https://expo.dev/blog/rss.xml
+      category: mobile
+      language: en
+      weight: 0.76
+      enabled: true
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - mobile
+      - react_native
+      - dev
+      platform: Expo
+      fetch_method: rss
+      interval_minutes: 60
+    - id: unity_blog
+      name: Unity Blog
+      url: https://unity.com/blog/rss
+      category: games
+      language: en
+      weight: 0.8
+      enabled: true
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - games
+      - unity
+      - engine
+      platform: Unity
+      fetch_method: rss
+      interval_minutes: 60
+    - id: godot_blog
+      name: Godot Blog
+      url: https://godotengine.org/rss.xml
+      category: games
+      language: en
+      weight: 0.78
+      enabled: true
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - games
+      - godot
+      - open_source
+      platform: Godot
+      fetch_method: rss
+      interval_minutes: 60
+    - id: godot_releases
+      name: Godot Releases
+      url: https://github.com/godotengine/godot/releases.atom
+      category: games
+      language: en
+      weight: 0.78
+      enabled: true
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - games
+      - godot
+      - release
+      platform: GitHub
+      fetch_method: github_releases
+      interval_minutes: 60
+    - id: gamedeveloper
+      name: Game Developer
+      url: https://www.gamedeveloper.com/rss.xml
+      category: games
+      language: en
+      weight: 0.76
+      enabled: true
+      source_type: specialist
+      editorial_priority: 3
+      topics:
+      - games
+      - industry
+      - dev
+      platform: Game Developer
+      fetch_method: rss
+      interval_minutes: 60
+    - id: elevenlabs_blog
+      name: ElevenLabs Blog
+      url: https://elevenlabs.io/blog/rss.xml
+      category: audio_video
+      language: en
+      weight: 0.82
+      enabled: true
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - voice
+      - tts
+      - audio
+      platform: ElevenLabs
+      fetch_method: rss
+      interval_minutes: 60
+    - id: suno_blog
+      name: Suno Blog
+      url: https://suno.com/blog/rss.xml
+      category: audio_video
+      language: en
+      weight: 0.74
+      enabled: true
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - music
+      - audio
+      - ai
+      platform: Suno
+      fetch_method: rss
+      interval_minutes: 60
+    - id: inworld_blog
+      name: Inworld AI Blog
+      url: https://inworld.ai/blog/rss.xml
+      category: audio_video
+      language: en
+      weight: 0.72
+      enabled: true
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - games
+      - characters
+      - voice
+      platform: Inworld
+      fetch_method: rss
+      interval_minutes: 60
     - id: digiato
-      name: "دیجیاتو"
-      url: "https://digiato.com/feed"
+      name: دیجیاتو
+      url: https://digiato.com/feed
       category: iran
       language: fa
       weight: 0.85
       enabled: true
-
+      source_type: media
+      editorial_priority: 3
+      topics:
+      - iran
+      - tech
+      - ai
+      platform: Digiato
+      fetch_method: rss
+      interval_minutes: 15
     - id: zoomit
-      name: "زومیت"
-      url: "https://www.zoomit.ir/feed/"
+      name: زومیت
+      url: https://www.zoomit.ir/feed/
       category: iran
       language: fa
       weight: 0.85
       enabled: true
-
+      source_type: media
+      editorial_priority: 3
+      topics:
+      - iran
+      - tech
+      - ai
+      platform: Zoomit
+      fetch_method: rss
+      interval_minutes: 15
     - id: peivast
-      name: "پیوست"
-      url: "https://peivast.com/feed/"
+      name: پیوست
+      url: https://peivast.com/feed/
       category: iran
       language: fa
       weight: 0.8
       enabled: true
-
+      source_type: media
+      editorial_priority: 3
+      topics:
+      - iran
+      - tech
+      - business
+      platform: Peivast
+      fetch_method: rss
+      interval_minutes: 20
     - id: irna
-      name: "ایرنا (فناوری)"
-      url: "https://www.irna.ir/rss"
+      name: ایرنا (فناوری)
+      url: https://www.irna.ir/rss
       category: iran
       language: fa
-      weight: 0.9
+      weight: 0.86
       enabled: true
+      source_type: media
+      editorial_priority: 3
+      topics:
+      - iran
+      - tech
+      platform: IRNA
+      fetch_method: rss
+      interval_minutes: 20
       include_keywords:
-        - "هوش مصنوعی"
-        - "هوش‌مصنوعی"
-        - "فناوری"
-        - "فناور"
-        - "ربات"
-        - "دیجیتال"
-        - "استارتاپ"
-        - "استارت‌آپ"
-        - "اینترنت"
-        - "سایبری"
-        - "تراشه"
-        - "موبایل"
-        - "رایانه"
-        - "کامپیوتر"
-        - "نرم‌افزار"
-        - "سخت‌افزار"
-        - "دانش‌بنیان"
-        - "دانش بنیان"
-        - "ماهواره"
-        - "فضایی"
-        - "گوگل"
-        - "اپل"
-        - "مایکروسافت"
-        - "متاورس"
-        - "بلاکچین"
-        - "رمزارز"
-
+      - هوش مصنوعی
+      - هوش‌مصنوعی
+      - فناوری
+      - فناور
+      - ربات
+      - دیجیتال
+      - استارتاپ
+      - استارت‌آپ
+      - اینترنت
+      - سایبری
+      - تراشه
+      - موبایل
+      - رایانه
+      - کامپیوتر
+      - نرم‌افزار
+      - سخت‌افزار
+      - دانش‌بنیان
+      - دانش بنیان
+      - ماهواره
+      - فضایی
+      - گوگل
+      - اپل
+      - مایکروسافت
+      - متاورس
+      - بلاکچین
+      - رمزارز
+      - برنامه‌نویسی
+      - اپلیکیشن
+      - بازی‌های رایانه‌ای
+      - بازی ویدیویی
+      - بازی موبایل
+      - صنعت بازی
+      - بازی‌سازی
+      - گیم
+      - طراحی گرافیک
+      - طراحی رابط
+      - طراحی محصول دیجیتال
+      notes: General news feed filtered by technology/AI keywords.
     - id: isna
-      name: "ایسنا (فناوری)"
-      url: "https://www.isna.ir/rss"
+      name: ایسنا (فناوری)
+      url: https://www.isna.ir/rss
       category: iran
       language: fa
-      weight: 0.9
+      weight: 0.86
       enabled: true
+      source_type: media
+      editorial_priority: 3
+      topics:
+      - iran
+      - tech
+      platform: ISNA
+      fetch_method: rss
+      interval_minutes: 20
       include_keywords:
-        - "هوش مصنوعی"
-        - "هوش‌مصنوعی"
-        - "فناوری"
-        - "فناور"
-        - "ربات"
-        - "دیجیتال"
-        - "استارتاپ"
-        - "استارت‌آپ"
-        - "اینترنت"
-        - "سایبری"
-        - "تراشه"
-        - "موبایل"
-        - "رایانه"
-        - "کامپیوتر"
-        - "نرم‌افزار"
-        - "سخت‌افزار"
-        - "دانش‌بنیان"
-        - "دانش بنیان"
-        - "ماهواره"
-        - "فضایی"
-        - "گوگل"
-        - "اپل"
-        - "مایکروسافت"
-        - "متاورس"
-        - "بلاکچین"
-        - "رمزارز"
+      - هوش مصنوعی
+      - هوش‌مصنوعی
+      - فناوری
+      - فناور
+      - ربات
+      - دیجیتال
+      - استارتاپ
+      - استارت‌آپ
+      - اینترنت
+      - سایبری
+      - تراشه
+      - موبایل
+      - رایانه
+      - کامپیوتر
+      - نرم‌افزار
+      - سخت‌افزار
+      - دانش‌بنیان
+      - دانش بنیان
+      - ماهواره
+      - فضایی
+      - گوگل
+      - اپل
+      - مایکروسافت
+      - متاورس
+      - بلاکچین
+      - رمزارز
+      - برنامه‌نویسی
+      - اپلیکیشن
+      - بازی‌های رایانه‌ای
+      - بازی ویدیویی
+      - بازی موبایل
+      - صنعت بازی
+      - بازی‌سازی
+      - گیم
+      - طراحی گرافیک
+      - طراحی رابط
+      - طراحی محصول دیجیتال
+      notes: General news feed filtered by technology/AI keywords.
+    - id: aider_releases
+      name: Aider Releases
+      url: https://github.com/Aider-AI/aider/releases.atom
+      category: coding
+      language: en
+      weight: 0.75
+      enabled: false
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - coding
+      - agents
+      platform: GitHub
+      fetch_method: atom
+      interval_minutes: 120
+      notes: Feed reachable but stale since 2026-02-12; keep inactive until activity resumes.
+    - id: bolt_blog
+      name: Bolt Blog
+      url: https://bolt.new/blog
+      category: coding
+      language: en
+      weight: 0.78
+      enabled: false
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - coding
+      - app_builder
+      platform: Bolt
+      fetch_method: html_custom
+      interval_minutes: 120
+      notes: No RSS; page has no reliable article/time markup. Requires dedicated HTML/JSON adapter.
+    - id: replit_changelog
+      name: Replit Changelog
+      url: https://replit.com/changelog
+      category: coding
+      language: en
+      weight: 0.78
+      enabled: false
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - coding
+      - app_builder
+      platform: Replit
+      fetch_method: html_custom
+      interval_minutes: 120
+      notes: Cloudflare 403 / JS-rendered; requires authenticated/API adapter.
+    - id: v0_changelog
+      name: v0 Changelog
+      url: https://v0.app/changelog
+      category: coding
+      language: en
+      weight: 0.78
+      enabled: false
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - coding
+      - app_builder
+      platform: v0
+      fetch_method: html_custom
+      interval_minutes: 120
+      notes: No RSS; JS-rendered changelog. Requires dedicated HTML/JSON adapter.
+    - id: flutterflow_blog
+      name: FlutterFlow Blog
+      url: https://www.flutterflow.io/blog
+      category: coding
+      language: en
+      weight: 0.74
+      enabled: false
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - coding
+      - mobile
+      - app_builder
+      platform: FlutterFlow
+      fetch_method: html_custom
+      interval_minutes: 120
+      notes: No RSS; custom HTML structure. Requires dedicated HTML/JSON adapter.
+    - id: elevenlabs_changelog
+      name: ElevenLabs Changelog
+      url: https://elevenlabs.io/changelog
+      category: audio_video
+      language: en
+      weight: 0.82
+      enabled: false
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - voice
+      - tts
+      - release
+      platform: ElevenLabs
+      fetch_method: html_custom
+      interval_minutes: 120
+      notes: Changelog page is HTML/JS; blog RSS is active, changelog needs custom adapter.
+    - id: runway_blog
+      name: Runway Blog
+      url: https://runwayml.com/blog
+      category: audio_video
+      language: en
+      weight: 0.78
+      enabled: false
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - video
+      - generation
+      - ai
+      platform: Runway
+      fetch_method: html_custom
+      interval_minutes: 120
+      notes: RSS endpoints return 404; requires dedicated HTML/JSON adapter.
+    - id: unreal_feed
+      name: Unreal Engine Feed
+      url: https://www.unrealengine.com/en-US/feed
+      category: games
+      language: en
+      weight: 0.78
+      enabled: false
+      source_type: official
+      editorial_priority: 4
+      topics:
+      - games
+      - unreal
+      - engine
+      platform: Unreal Engine
+      fetch_method: html_custom
+      interval_minutes: 120
+      notes: Returns 403 to this client; requires dedicated/authenticated adapter.
+    - id: windsurf_changelog
+      name: Windsurf Changelog
+      url: https://windsurf.com/changelog
+      category: coding
+      language: en
+      weight: 0.8
+      enabled: false
+      source_type: release
+      editorial_priority: 4
+      topics:
+      - coding
+      - ide
+      - agents
+      platform: Windsurf
+      fetch_method: html_custom
+      interval_minutes: 120
+      notes: JS-rendered changelog; requires dedicated adapter.
+    - id: anthropic_news
+      name: Anthropic News
+      url: https://www.anthropic.com/news
+      category: world
+      language: en
+      weight: 0.94
+      enabled: false
+      source_type: official
+      editorial_priority: 5
+      topics:
+      - ai
+      - models
+      - policy
+      platform: Anthropic
+      fetch_method: html_custom
+      interval_minutes: 60
+      notes: Official RSS endpoints return 404; requires dedicated HTML/JSON adapter.

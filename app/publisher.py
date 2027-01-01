@@ -22,8 +22,10 @@ from aiogram.exceptions import (
 from aiogram.types import BufferedInputFile
 
 from .config import Settings
+from .images import prepare_image
 from .post import Delivery, format_post
-from .repository import Repository
+from .redaction import sanitize_text
+from .repository import Repository, Status
 
 log = logging.getLogger(__name__)
 
@@ -77,11 +79,13 @@ class Publisher:
         *,
         bot: Bot | None = None,
         send_post: SendPostFn | None = None,
+        client: httpx.AsyncClient | None = None,
     ) -> None:
         self.repo = repo
         self.settings = settings
         self.bot = bot
         self._send_post = send_post
+        self.client = client
 
     # ------------------------------------------------------------------
     async def _default_send(self, item: dict[str, Any], delivery: Delivery) -> int:
@@ -117,6 +121,22 @@ class Publisher:
         Flow: atomic DB claim -> send to Telegram -> record result.
         A second call (double click, retry, restart) can never re-send a sent item.
         """
+        # Prepare the image only for items that were actually approved (never for drafts
+        # rejected at review), and before claiming publish so a crash during image fetch
+        # cannot leave a false "unknown publish" state.
+        item = self.repo.get_item(item_id)
+        if (
+            item is not None
+            and self.client is not None
+            and str(item.get("status")) == Status.APPROVED.value
+            and int(item.get("version", -1)) == int(version)
+            and not item.get("image_bytes")
+        ):
+            try:
+                await prepare_image(self.repo, self.settings, item, self.client)
+            except Exception as exc:  # noqa: BLE001 - publish must still work without an image
+                log.warning("image preparation failed item=%s: %s", item_id, type(exc).__name__)
+            item = self.repo.get_item(item_id)
         ok, reason = self.repo.claim_publish(item_id, version, str(self.settings.channel_id))
         if not ok:
             log.info("publish claim refused item=%s version=%s reason=%s", item_id, version, reason)
@@ -130,12 +150,13 @@ class Publisher:
             sources,
             photo_caption_limit=self.settings.photo_caption_limit,
             text_limit=self.settings.text_limit,
+            channel_handle=self.settings.channel_handle,
         )
         try:
             message_id = await self._send(item, delivery)
         except Exception as exc:  # noqa: BLE001
             ambiguous = _is_ambiguous(exc)
-            error = _error_text(exc)
+            error = sanitize_text(_error_text(exc), self.settings.secrets())
             state = self.repo.fail_publish(item_id, version, error, ambiguous=ambiguous)
             log.error(
                 "publish failed item=%s version=%s state=%s error=%s",

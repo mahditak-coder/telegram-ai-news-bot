@@ -11,11 +11,12 @@ from pathlib import Path
 import httpx
 from aiogram import Bot
 
-from .config import Settings, load_settings
+from .config import ConfigError, Settings, load_settings
 from .db import Database
 from .llm import LLMClient, build_targets
+from .redaction import sanitize_text
 from .repository import Repository
-from .sources import FeedError, fetch_feed
+from .sources import FeedError, build_safe_client, fetch_feed
 
 log = logging.getLogger(__name__)
 
@@ -84,39 +85,72 @@ async def run_doctor(
 
     # ---------------- config ----------------
     missing = settings.missing_required()
+    validation_error = ""
+    if not missing:
+        try:
+            settings.validate()
+        except ConfigError as exc:
+            validation_error = sanitize_text(str(exc), settings.secrets())
     active_chain = " → ".join(f"{p.id}/{'|'.join(p.models)}" for p in settings.chain) or "—"
     skipped_txt = "؛ ".join(f"{pid}: {why}" for pid, why in settings.skipped_providers) or "—"
+    config_ok = not missing and not validation_error
+    detail = ("همهٔ مقادیر لازم موجود است" if config_ok else "مقادیر کم: " + "، ".join(missing))
+    if validation_error:
+        detail = "پیکربندی نامعتبر است: " + validation_error
+    detail += f" | زنجیرهٔ مدل: {active_chain} | غیرفعال: {skipped_txt}"
     results.append(CheckResult(
         key="config",
         title="پیکربندی",
-        ok=not missing,
+        ok=config_ok,
         critical=True,
-        detail=("همهٔ مقادیر لازم موجود است" if not missing else "مقادیر کم: " + "، ".join(missing))
-        + f" | زنجیرهٔ مدل: {active_chain} | غیرفعال: {skipped_txt}",
+        detail=detail,
     ))
 
     # ---------------- database ----------------
     own_db: Database | None = None
-    try:
-        if repo is None:
-            own_db = Database(settings.db_path)
-            repo = Repository(own_db)
-        integrity = repo.db.integrity_check()
-        counts = repo.counts_by_status()
-        total = sum(counts.values())
-        results.append(CheckResult(
-            key="database",
-            title="پایگاه دادهٔ SQLite",
-            ok=integrity.lower() == "ok",
-            critical=True,
-            detail=f"integrity={integrity} | مجموع خبر={total} | در صف={repo.queue_count()}",
-        ))
-    except Exception as exc:  # noqa: BLE001
-        results.append(CheckResult(key="database", title="پایگاه دادهٔ SQLite", ok=False, critical=True,
-                                   detail=f"{type(exc).__name__}: {str(exc)[:160]}"))
-        if repo is None and own_db is not None:
-            own_db.close()
-        own_db = None
+    if repo is None:
+        db_path = Path(settings.db_path)
+        if str(settings.db_path) != ":memory:" and not db_path.exists():
+            results.append(CheckResult(
+                key="database", title="پایگاه دادهٔ SQLite", ok=False, critical=True,
+                detail="فایل پایگاه داده پیدا نشد (بدون ایجاد فایل جدید)",
+            ))
+        else:
+            try:
+                own_db = Database(settings.db_path, readonly=True)
+                repo = Repository(own_db, secrets=settings.secrets())
+            except Exception as exc:  # noqa: BLE001
+                results.append(CheckResult(
+                    key="database", title="پایگاه دادهٔ SQLite", ok=False, critical=True,
+                    detail=f"{type(exc).__name__}: {str(exc)[:160]}",
+                ))
+                if own_db is not None:
+                    own_db.close()
+                own_db = None
+                repo = None
+    if repo is not None:
+        try:
+            integrity = repo.db.integrity_check()
+            counts = repo.counts_by_status()
+            total = sum(counts.values())
+            queue = repo.queue_breakdown()
+            results.append(CheckResult(
+                key="database",
+                title="پایگاه دادهٔ SQLite",
+                ok=integrity.lower() == "ok",
+                critical=True,
+                detail=(
+                    f"integrity={integrity} | مجموع خبر={total} | "
+                    f"صف پردازش={queue['processing']} | منتظر تأیید/ویرایش={queue['review']} | "
+                    f"در نوبت انتشار={queue['publishing']} | کهنه={queue['stale']}"
+                ),
+            ))
+        except Exception as exc:  # noqa: BLE001
+            results.append(CheckResult(key="database", title="پایگاه دادهٔ SQLite", ok=False, critical=True,
+                                       detail=f"{type(exc).__name__}: {str(exc)[:160]}"))
+            if own_db is not None:
+                own_db.close()
+                own_db = None
 
     # ---------------- telegram bot ----------------
     own_bot = False
@@ -201,25 +235,31 @@ async def run_doctor(
     # ---------------- feeds ----------------
     own_client = False
     if client is None:
-        client = httpx.AsyncClient(
+        client = build_safe_client(
             timeout=settings.request_timeout_seconds,
             headers={"User-Agent": settings.user_agent},
-            follow_redirects=True,
+            follow_redirects=False,
         )
         own_client = True
     try:
-        enabled_sources = [s for s in settings.sources if s.enabled]
-        disabled_sources = [s for s in settings.sources if not s.enabled]
-        sem = asyncio.Semaphore(6)
+        enabled_sources = [s for s in settings.sources if s.effectively_enabled()]
+        disabled_sources = [s for s in settings.sources if not s.effectively_enabled()]
+        sem = asyncio.Semaphore(max(1, min(10, int(settings.collect_concurrency or 6))))
 
         async def probe_feed(src):
             async with sem:
+                timeout = (
+                    float(src.timeout_seconds)
+                    if src.timeout_seconds and src.timeout_seconds > 0
+                    else float(settings.request_timeout_seconds)
+                )
                 try:
                     items, entries = await fetch_feed(
-                        client, src, timeout=settings.request_timeout_seconds,
+                        client, src, timeout=timeout,
                         max_summary_chars=settings.max_summary_chars,
                     )
-                    return src, True, f"{len(items)} خبر قابل‌استفاده از {entries} ورودی"
+                    method = src.fetch_method or "rss"
+                    return src, True, f"{len(items)} خبر قابل‌استفاده از {entries} ورودی ({method})"
                 except FeedError as exc:
                     return src, False, str(exc)
                 except Exception as exc:  # noqa: BLE001
@@ -227,11 +267,17 @@ async def run_doctor(
 
         feed_results = await asyncio.gather(*(probe_feed(s) for s in enabled_sources)) if enabled_sources else []
         for src, ok, detail in feed_results:
-            results.append(CheckResult(key=f"feed:{src.id}", title=f"فید {src.name}", ok=ok, critical=False,
+            results.append(CheckResult(key=f"feed:{src.id}", title=f"منبع {src.name}", ok=ok, critical=False,
                                        detail=detail))
         for src in disabled_sources:
-            results.append(CheckResult(key=f"feed:{src.id}", title=f"فید {src.name}", ok=True, critical=False,
-                                       skipped=True, detail="در config.yaml غیرفعال است"))
+            if not src.method_supported():
+                detail = src.disabled_reason or f"روش دریافت «{src.fetch_method}» پیاده‌سازی نشده است؛ غیرفعال ماند"
+            elif src.disabled_reason:
+                detail = f"غیرفعال: {src.disabled_reason}"
+            else:
+                detail = "در config.yaml غیرفعال است"
+            results.append(CheckResult(key=f"feed:{src.id}", title=f"منبع {src.name}", ok=True, critical=False,
+                                       skipped=True, detail=detail))
     finally:
         if own_client:
             await client.aclose()
@@ -242,7 +288,10 @@ async def run_doctor(
                 pass
         if own_db is not None:
             own_db.close()
-
+    secrets = settings.secrets()
+    for r in results:
+        if r.detail:
+            r.detail = sanitize_text(r.detail, secrets)
     return results
 
 
@@ -256,8 +305,12 @@ async def _cli() -> int:
     parser.add_argument("--config", default=None, help="path to config.yaml")
     parser.add_argument("--env", default=None, help="path to .env")
     args = parser.parse_args()
-    settings = load_settings(base_dir=args.base_dir, env_file=args.env, config_file=args.config)
-    settings.log_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        settings = load_settings(base_dir=args.base_dir, env_file=args.env, config_file=args.config)
+    except ConfigError as exc:
+        print(f"❌ خطای پیکربندی: {sanitize_text(str(exc))}")
+        return 2
+    # Doctor is a read-only diagnostic: never create log/DB directories here.
     results = await run_doctor(settings)
     print(format_report(results))
     return exit_code(results)

@@ -134,7 +134,9 @@ async def test_collector_does_not_cross_language_merge_item_from_previous_day(re
         fetched_at=day_start - 3600,
     )
     fa_src = SourceConfig(id="fa_src", name="Persian Source", url="https://fa.test/feed", weight=0.85, language="fa")
-    test_settings = dataclasses.replace(settings, sources=(fa_src,))
+    # Use a small stale threshold so yesterday's item is stale regardless of the
+    # wall-clock time this test runs (03:00 runs would otherwise be < 12h old).
+    test_settings = dataclasses.replace(settings, sources=(fa_src,), stale_after_hours=0.1)
     feeds = {
         "fa_src": [
             _feed_item(
