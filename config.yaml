@@ -160,10 +160,17 @@ images:
     timeout_seconds: 10
     max_bytes: 300000
   generated:
-    # OpenAI-compatible POST {base_url}/images/generations.
+    # provider: openai -> OpenAI-compatible POST {base_url}/images/generations
+    # provider: cloudflare -> Workers AI POST {base_url}/{model}
+    # Cloudflare example (set in .env):
+    #   IMAGE_API_PROVIDER=cloudflare
+    #   IMAGE_API_BASE_URL=https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai/run
+    #   IMAGE_API_MODEL=@cf/leonardo/lucid-origin
     # Stays safely inactive until IMAGE_API_BASE_URL, IMAGE_API_KEY and
     # IMAGE_API_MODEL are set in .env.
     enabled: true
+    provider: openai
+    provider_env: IMAGE_API_PROVIDER
     base_url_env: IMAGE_API_BASE_URL
     api_key_env: IMAGE_API_KEY
     model_env: IMAGE_API_MODEL

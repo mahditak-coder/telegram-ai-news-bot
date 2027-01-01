@@ -198,11 +198,47 @@ def test_image_generation_config_loads_16_9_and_hides_api_key(tmp_path):
     s = load_settings(base_dir=tmp_path, config_file=cfg, env=env)
     s.validate()
     assert s.image_gen.enabled is True
+    assert s.image_gen.provider == "openai"
     assert s.image_gen.base_url == "https://images.test/v1"
     assert s.image_gen.model == "img-model"
     assert s.image_gen.size == "1280x720"
     assert "img-super-secret-key-123456" not in repr(s)
     assert "img-super-secret-key-123456" in s.secrets()
+
+
+def test_image_generation_config_supports_cloudflare_provider_and_rejects_unknown(tmp_path):
+    data = _base_config()
+    data["images"]["generated"] = {
+        "enabled": True,
+        "provider": "openai",
+        "provider_env": "IMAGE_API_PROVIDER",
+        "base_url_env": "IMAGE_API_BASE_URL",
+        "api_key_env": "IMAGE_API_KEY",
+        "model_env": "IMAGE_API_MODEL",
+        "size": "1280x720",
+        "timeout_seconds": 120,
+    }
+    cfg = _write_config(tmp_path, data)
+    env = {
+        **_env(),
+        "IMAGE_API_PROVIDER": "cloudflare",
+        "IMAGE_API_BASE_URL": "https://api.cloudflare.com/client/v4/accounts/acc123/ai/run",
+        "IMAGE_API_KEY": "cf-super-secret-token-123456",
+        "IMAGE_API_MODEL": "@cf/leonardo/lucid-origin",
+    }
+    s = load_settings(base_dir=tmp_path, config_file=cfg, env=env)
+    s.validate()
+    assert s.image_gen.enabled is True
+    assert s.image_gen.provider == "cloudflare"
+    assert s.image_gen.model == "@cf/leonardo/lucid-origin"
+    assert "cf-super-secret-token-123456" not in repr(s)
+    assert "cf-super-secret-token-123456" in s.secrets()
+
+    bad = dataclasses.replace(
+        s, image_gen=dataclasses.replace(s.image_gen, provider="unknown-provider")
+    )
+    with pytest.raises(ConfigError, match="provider"):
+        bad.validate()
 
 
 def test_invalid_timezone_rejected_and_malformed_daily_report_time_blocked_by_validate(tmp_path):

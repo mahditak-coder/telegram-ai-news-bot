@@ -230,6 +230,7 @@ async def run_doctor(
             key="imagegen", title="سرویس ساخت عکس", ok=True, critical=False,
             detail=(
                 f"فعال با مدل {settings.image_gen.model} | اندازهٔ {settings.image_gen.size} | "
+                f"ارائه‌دهنده: {settings.image_gen.provider} | "
                 "فقط عکس ساخته‌شدهٔ ۱۶:۹ برای پست‌های عمومی"
             ),
         ))

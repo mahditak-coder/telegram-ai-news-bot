@@ -62,6 +62,7 @@ FETCH_METHOD_LABELS_FA: dict[str, str] = {
     "json_api": "JSON API",
     "html": "HTML Changelog",
 }
+IMAGE_GEN_PROVIDERS: tuple[str, ...] = ("openai", "cloudflare")
 
 
 def source_method_supported(method: str) -> bool:
@@ -245,6 +246,7 @@ class ImageGenConfig:
     size: str = "1280x720"
     timeout_seconds: float = 120.0
     disabled_reason: str = ""
+    provider: str = "openai"
 
 
 @dataclass(frozen=True)
@@ -487,6 +489,10 @@ class Settings:
         _range("images.download_timeout_seconds", self.image_download_timeout_seconds, 1, 300)
         _range("images.og_image.timeout_seconds", self.image_og_timeout_seconds, 1, 300)
         _range("images.generated.timeout_seconds", self.image_gen.timeout_seconds, 1, 600)
+        if self.image_gen.provider not in IMAGE_GEN_PROVIDERS:
+            raise ConfigError(
+                "images.generated.provider must be one of: " + ", ".join(IMAGE_GEN_PROVIDERS)
+            )
         _int_range("images.max_bytes", self.image_max_bytes, 1024, 5_000_000)
         _int_range("images.og_image.max_bytes", self.image_og_max_bytes, 1024, 10_000_000)
         _range("images.og_image.min_score", self.image_og_min_score, 1, 10)
@@ -664,6 +670,10 @@ def load_settings(
 
     # ---------------- image generation ----------------
     gen_enabled = bool(gen_raw.get("enabled", False))
+    gen_provider = (
+        _env_get(environ, gen_raw.get("provider_env"))
+        or str(gen_raw.get("provider") or "openai")
+    ).strip().lower()
     gen_base = _env_get(environ, gen_raw.get("base_url_env")) or str(gen_raw.get("base_url") or "")
     gen_key = _env_get(environ, gen_raw.get("api_key_env"))
     gen_model = _env_get(environ, gen_raw.get("model_env")) or str(gen_raw.get("model") or "")
@@ -682,6 +692,7 @@ def load_settings(
         size=str(gen_raw.get("size", "1280x720")),
         timeout_seconds=_safe_float(gen_raw.get("timeout_seconds", 120), 120.0, 1.0, 600.0),
         disabled_reason=gen_reason,
+        provider=gen_provider,
     )
 
     # ---------------- sources ----------------

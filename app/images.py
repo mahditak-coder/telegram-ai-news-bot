@@ -385,17 +385,36 @@ def is_important(item: Mapping[str, Any], min_score: float) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# OpenAI-compatible image generation
+# Image generation: OpenAI-compatible or Cloudflare Workers AI
 # ---------------------------------------------------------------------------
-async def generate_image(
-    gen: ImageGenConfig,
-    prompt: str,
-    *,
-    client: httpx.AsyncClient | None = None,
+def _image_size_dimensions(size: str) -> tuple[int, int]:
+    match = re.fullmatch(r"(\d{2,5})x(\d{2,5})", str(size or "").strip())
+    if not match:
+        raise ImageError("image size must look like WIDTHxHEIGHT")
+    width, height = int(match.group(1)), int(match.group(2))
+    if width <= 0 or height <= 0:
+        raise ImageError("image size must look like WIDTHxHEIGHT")
+    return width, height
+
+
+def _decode_base64_image(encoded: Any, *, invalid_message: str) -> tuple[bytes, str]:
+    if not isinstance(encoded, str) or not encoded:
+        raise ImageError(invalid_message)
+    if len(encoded) > MAX_RESPONSE_BYTES * 2:
+        raise ImageError("generated image too large")
+    try:
+        raw = base64.b64decode(re.sub(r"\s+", "", encoded), validate=True)
+    except Exception as exc:  # noqa: BLE001
+        raise ImageError("generated image base64 invalid") from exc
+    mime = sniff_image_mime(raw)
+    if not mime:
+        raise ImageError("generated image format not supported")
+    return raw, mime
+
+
+async def _generate_openai_image(
+    gen: ImageGenConfig, prompt: str, http: httpx.AsyncClient
 ) -> tuple[bytes, str]:
-    """Call an OpenAI-compatible /images/generations endpoint. Returns (bytes, mime)."""
-    if not gen.enabled:
-        raise ImageError(gen.disabled_reason or "image generation disabled")
     url = f"{gen.base_url.rstrip('/')}/images/generations"
     headers = {"Authorization": f"Bearer {gen.api_key}", "Content-Type": "application/json"}
     base_payload: dict[str, Any] = {
@@ -404,6 +423,91 @@ async def generate_image(
         "n": 1,
         "size": gen.size,
     }
+    response = None
+    for payload in ({**base_payload, "response_format": "b64_json"}, base_payload):
+        response = await http.post(url, headers=headers, json=payload, timeout=gen.timeout_seconds)
+        if response.status_code < 400:
+            break
+        if response.status_code not in (400, 422):
+            break
+    assert response is not None
+    if response.status_code >= 400:
+        raise ImageError(f"image API HTTP {response.status_code}")
+    data = response.json()
+    if not isinstance(data, dict):
+        raise ImageError("image API returned invalid payload")
+    entries = data.get("data") or []
+    if not isinstance(entries, list) or not entries:
+        raise ImageError("image API returned no data")
+    first = entries[0]
+    if not isinstance(first, dict):
+        raise ImageError("image API returned invalid item")
+    if first.get("b64_json"):
+        return _decode_base64_image(
+            first["b64_json"], invalid_message="image API returned invalid b64_json"
+        )
+    image_url = first.get("url")
+    if image_url:
+        return await download_image(http, image_url, timeout=gen.timeout_seconds)
+    raise ImageError("image API response has neither b64_json nor url")
+
+
+async def _generate_cloudflare_image(
+    gen: ImageGenConfig, prompt: str, http: httpx.AsyncClient
+) -> tuple[bytes, str]:
+    """Call Cloudflare Workers AI REST (`POST {base_url}/{model}`).
+
+    Supports JSON responses with base64 `result.image` (e.g. Leonardo
+    lucid-origin) and binary `image/*` responses (e.g. Phoenix).
+    """
+    url = f"{gen.base_url.rstrip('/')}/{gen.model.lstrip('/')}"
+    headers = {"Authorization": f"Bearer {gen.api_key}", "Content-Type": "application/json"}
+    width, height = _image_size_dimensions(gen.size)
+    response = await http.post(
+        url,
+        headers=headers,
+        json={"prompt": prompt, "width": width, "height": height},
+        timeout=gen.timeout_seconds,
+    )
+    if response.status_code >= 400:
+        raise ImageError(f"image API HTTP {response.status_code}")
+    content_type = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
+    if content_type.startswith("image/"):
+        raw = response.content
+        if not raw:
+            raise ImageError("image API returned empty image")
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise ImageError("generated image too large")
+        mime = sniff_image_mime(raw)
+        if not mime:
+            raise ImageError("generated image format not supported")
+        return raw, mime
+    data = response.json()
+    if not isinstance(data, dict):
+        raise ImageError("image API returned invalid payload")
+    if data.get("success") is False:
+        raise ImageError("image API returned failure")
+    result = data.get("result")
+    if isinstance(result, dict):
+        encoded = result.get("image")
+    elif isinstance(result, str):
+        encoded = result
+    else:
+        encoded = None
+    if not isinstance(encoded, str) or not encoded:
+        raise ImageError("image API returned no image")
+    return _decode_base64_image(encoded, invalid_message="image API returned invalid image")
+
+
+async def generate_image(
+    gen: ImageGenConfig,
+    prompt: str,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[bytes, str]:
+    """Generate one image; returns (bytes, mime)."""
+    if not gen.enabled:
+        raise ImageError(gen.disabled_reason or "image generation disabled")
     own_client = client is None
     if client is not None:
         http = client
@@ -412,43 +516,9 @@ async def generate_image(
 
         http = build_safe_client(timeout=gen.timeout_seconds, follow_redirects=True)
     try:
-        response = None
-        for payload in ({**base_payload, "response_format": "b64_json"}, base_payload):
-            response = await http.post(url, headers=headers, json=payload, timeout=gen.timeout_seconds)
-            if response.status_code < 400:
-                break
-            if response.status_code not in (400, 422):
-                break
-        assert response is not None
-        if response.status_code >= 400:
-            raise ImageError(f"image API HTTP {response.status_code}")
-        data = response.json()
-        if not isinstance(data, dict):
-            raise ImageError("image API returned invalid payload")
-        entries = data.get("data") or []
-        if not isinstance(entries, list) or not entries:
-            raise ImageError("image API returned no data")
-        first = entries[0]
-        if not isinstance(first, dict):
-            raise ImageError("image API returned invalid item")
-        if first.get("b64_json"):
-            encoded = first["b64_json"]
-            if not isinstance(encoded, str) or not encoded:
-                raise ImageError("image API returned invalid b64_json")
-            if len(encoded) > MAX_RESPONSE_BYTES * 2:
-                raise ImageError("generated image too large")
-            try:
-                raw = base64.b64decode(re.sub(r"\s+", "", encoded), validate=True)
-            except Exception as exc:  # noqa: BLE001
-                raise ImageError("generated image base64 invalid") from exc
-            mime = sniff_image_mime(raw)
-            if not mime:
-                raise ImageError("generated image format not supported")
-            return raw, mime
-        image_url = first.get("url")
-        if image_url:
-            return await download_image(http, image_url, timeout=gen.timeout_seconds)
-        raise ImageError("image API response has neither b64_json nor url")
+        if gen.provider == "cloudflare":
+            return await _generate_cloudflare_image(gen, prompt, http)
+        return await _generate_openai_image(gen, prompt, http)
     except ImageError:
         raise
     except Exception as exc:  # noqa: BLE001

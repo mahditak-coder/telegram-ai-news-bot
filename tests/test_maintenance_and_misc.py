@@ -170,6 +170,7 @@ def _generated_settings(settings, **overrides):
     image_gen = dataclasses.replace(
         settings.image_gen,
         enabled=True,
+        provider="openai",
         base_url="https://images.test/v1",
         api_key="img-secret-key-123456",
         model="img-model",
@@ -367,6 +368,80 @@ async def test_generate_image_url_response_and_response_format_retry(monkeypatch
     assert payloads[0]["response_format"] == "b64_json"
     assert "response_format" not in payloads[1]
     assert payloads[0]["size"] == "1280x720" and payloads[0]["n"] == 1
+
+
+@pytest.mark.asyncio
+async def test_generate_image_cloudflare_json_and_binary_responses(settings):
+    gen = dataclasses.replace(
+        _generated_settings(settings).image_gen,
+        provider="cloudflare",
+        base_url="https://api.cloudflare.com/client/v4/accounts/acc123/ai/run",
+        model="@cf/leonardo/lucid-origin",
+    )
+    jpeg = _jpeg(1280, 720)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        payload = json.loads(request.content)
+        assert str(request.url) == (
+            "https://api.cloudflare.com/client/v4/accounts/acc123/ai/run/"
+            "@cf/leonardo/lucid-origin"
+        )
+        assert request.headers["authorization"] == "Bearer img-secret-key-123456"
+        assert payload == {"prompt": "A safe scene", "width": 1280, "height": 720}
+        if calls == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "errors": [],
+                    "result": {"image": base64.b64encode(jpeg).decode()},
+                },
+            )
+        return httpx.Response(
+            200, content=jpeg, headers={"content-type": "image/jpeg"}
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        data, mime = await generate_image(gen, "A safe scene", client=client)
+        assert data == jpeg and mime == "image/jpeg"
+        assert validate_generated_image(
+            data, mime, max_bytes=5_000_000, size="1280x720"
+        ) == (1280, 720)
+        data2, mime2 = await generate_image(gen, "A safe scene", client=client)
+        assert data2 == jpeg and mime2 == "image/jpeg"
+    assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_generate_image_cloudflare_rejects_http_failure_and_invalid_payload(settings):
+    gen = dataclasses.replace(
+        _generated_settings(settings).image_gen,
+        provider="cloudflare",
+        base_url="https://api.cloudflare.com/client/v4/accounts/acc123/ai/run",
+        model="@cf/leonardo/lucid-origin",
+    )
+    responses = [
+        httpx.Response(403, json={"success": False, "errors": [{"message": "denied"}]}),
+        httpx.Response(200, json={"success": False, "errors": [{"message": "model failed"}]}),
+        httpx.Response(200, json={"success": True, "result": {}}),
+        httpx.Response(200, json={"success": True, "result": {"image": "not-base64"}}),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return responses.pop(0)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ImageError, match="HTTP 403"):
+            await generate_image(gen, "A safe scene", client=client)
+        with pytest.raises(ImageError, match="failure"):
+            await generate_image(gen, "A safe scene", client=client)
+        with pytest.raises(ImageError, match="no image"):
+            await generate_image(gen, "A safe scene", client=client)
+        with pytest.raises(ImageError, match="base64"):
+            await generate_image(gen, "A safe scene", client=client)
 
 
 def test_validate_generated_image_checks_mime_size_dimensions_and_aspect_ratio():
