@@ -6,11 +6,13 @@ import dataclasses
 import json
 import logging
 import struct
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.methods import SendMessage
+from aiogram.types import LinkPreviewOptions
 
 from app.publisher import Publisher
 from app.repository import Status
@@ -193,6 +195,34 @@ async def test_publisher_prefers_generated_photo_when_caption_fits(repo, setting
     assert result.status == "published"
     assert sender.deliveries[0].mode == "photo"
     assert "تصویر ساخته‌شده با هوش مصنوعی" not in sender.deliveries[0].plain
+
+
+@pytest.mark.asyncio
+async def test_text_publication_disables_link_preview_for_compact_source_link(
+    repo, settings
+):
+    item_id = make_approved(repo)
+
+    class FakeChannelBot:
+        def __init__(self) -> None:
+            self.messages: list[dict] = []
+
+        async def send_message(self, **kwargs):
+            self.messages.append(kwargs)
+            return SimpleNamespace(message_id=777)
+
+        async def send_photo(self, **kwargs):
+            raise AssertionError("photo send not expected")
+
+    bot = FakeChannelBot()
+    publisher = Publisher(repo, settings, bot=bot)
+    result = await publisher.publish_approved(item_id, 1)
+
+    assert result.status == "published" and result.message_id == 777
+    call = bot.messages[0]
+    assert '<a href="https://example.com/news/1">منبع</a>' in call["text"]
+    options = call["link_preview_options"]
+    assert isinstance(options, LinkPreviewOptions) and options.is_disabled is True
 
 
 @pytest.mark.asyncio

@@ -12,6 +12,7 @@ def make_item(**over):
         "title_fa": "اوپن‌ای‌آی مدل تازه‌ای معرفی کرد",
         "body_fa": "اوپن‌ای‌آی از یک مدل جدید رونمایی کرد که سریع‌تر از نسخهٔ قبل است.",
         "summary": "OpenAI launched a new model.",
+        "url": "https://techcrunch.com/news/openai-model?utm_source=x&a=1",
         "score": 8.5,
         "urgent": False,
         "stale": False,
@@ -48,6 +49,13 @@ def test_short_post_with_photo_fits_caption_limit():
     assert "TechCrunch" not in d.html and "The Verge" not in d.html
     assert "📌 منبع" not in d.plain and "📷 عکس" not in d.plain
     assert "تصویر ساخته‌شده با هوش مصنوعی" not in d.plain
+    # The long original URL stays hidden behind one compact clickable word.
+    assert f"{CARD_SEPARATOR}\n🔗 منبع\n📡 @DigiVerc" in d.plain
+    assert "https://techcrunch.com" not in d.plain
+    assert (
+        '<a href="https://techcrunch.com/news/openai-model?utm_source=x&amp;a=1">منبع</a>'
+        in d.html
+    )
 
 
 def test_text_longer_than_1024_is_sent_without_photo():
@@ -135,9 +143,33 @@ def test_channel_handle_is_configurable_normalized_and_html_escaped():
     d = format_post(make_item(image_bytes=None), SOURCES, channel_handle="Digi<Ver>&c")
     assert d.plain.endswith("📡 @Digi<Ver>&c")
     assert "📡 @Digi&lt;Ver&gt;&amp;c" in d.html
-    # A completely empty handle omits the separator/signature block.
+    # An empty handle drops the signature but keeps the compact source link.
     d2 = format_post(make_item(image_bytes=None, unverified=False, ai_image=False), SOURCES, channel_handle="")
-    assert "┈┈" not in d2.plain and "📡" not in d2.plain
+    assert "📡" not in d2.plain
+    assert d2.plain.endswith(f"{CARD_SEPARATOR}\n🔗 منبع")
+    # With neither a handle nor a source URL, the separator block is omitted.
+    d3 = format_post(
+        make_item(image_bytes=None, unverified=False, ai_image=False, url=""),
+        SOURCES,
+        channel_handle="",
+    )
+    assert "┈┈" not in d3.plain and "📡" not in d3.plain and "🔗 منبع" not in d3.plain
+
+
+def test_public_source_link_is_one_compact_word_and_rejects_unsafe_urls():
+    for bad_url in ("javascript:alert(1)", "ftp://example.com/x", "not-a-url", "", None):
+        d = format_post(make_item(url=bad_url), SOURCES)
+        assert "🔗 منبع" not in d.plain
+        assert "<a " not in d.html
+        assert "javascript:" not in d.html
+
+    # Quotes and ampersands in a valid URL are escaped inside the href only.
+    item = make_item(url='https://news.test/a?x=1&y="z"')
+    d = format_post(item, SOURCES)
+    assert "🔗 منبع" in d.plain
+    assert 'https://news.test/a?x=1&amp;y=&quot;z&quot;' in d.html
+    assert "https://news.test" not in d.plain
+    assert ">منبع</a>" in d.html
 
 
 def test_review_card_never_exceeds_4096_even_with_header_and_long_body():

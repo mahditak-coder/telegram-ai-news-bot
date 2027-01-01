@@ -91,7 +91,7 @@ def test_review_keyboard_has_clean_short_labels_in_required_rows():
     ]
 
 
-def test_public_post_omits_source_credits_for_generated_photos_and_review_card_keeps_them():
+def test_public_post_omits_source_names_and_compact_link_is_clickable_for_photos():
     item = make_card_item(
         image_bytes=b"fake-image", image_source="generated", ai_image=True,
     )
@@ -101,6 +101,10 @@ def test_public_post_omits_source_credits_for_generated_photos_and_review_card_k
     assert "تصویر ساخته‌شده با هوش مصنوعی" not in d.plain
     assert "TechCrunch" not in d.plain and "The Verge" not in d.plain
     assert "TechCrunch" not in d.html and "The Verge" not in d.html
+    # One-word footer link; the long URL exists only inside the HTML href.
+    assert "🔗 منبع" in d.plain
+    assert "https://techcrunch.com" not in d.plain
+    assert '<a href="https://techcrunch.com/news?utm_source=x&amp;a=1">منبع</a>' in d.html
     assert "📡 @DigiVerc" in d.plain
 
 
@@ -135,11 +139,13 @@ def test_public_post_and_review_card_share_identical_title_body_and_paragraphs()
         "پاراگراف سوم نتیجه و اهمیت خبر را توضیح می‌دهد."
     )
     assert d.plain == (
-        f"{display_title}\n\n{expected}\n\n#هوش_مصنوعی\n\n{CARD_SEPARATOR}\n📡 @DigiVerc"
+        f"{display_title}\n\n{expected}\n\n#هوش_مصنوعی\n\n"
+        f"{CARD_SEPARATOR}\n🔗 منبع\n📡 @DigiVerc"
     )
     assert d.plain.startswith(display_title + "\n\n" + expected)
     assert f"<b>{display_title}</b>" in d.html and expected_html in d.html
     assert "<blockquote>" in d.html and "#هوش_مصنوعی" in d.html
+    assert '<a href="https://techcrunch.com/news?utm_source=x&amp;a=1">منبع</a>' in d.html
     # Review card has the same title/body text and paragraphing; only admin metadata differs.
     assert f"<b>{display_title}</b>" in card and expected_html in card
     assert f"\n\n#هوش_مصنوعی\n\n{CARD_SEPARATOR}" in card

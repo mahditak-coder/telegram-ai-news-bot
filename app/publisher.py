@@ -19,7 +19,7 @@ from aiogram.exceptions import (
     TelegramServerError,
     TelegramUnauthorizedError,
 )
-from aiogram.types import BufferedInputFile
+from aiogram.types import BufferedInputFile, LinkPreviewOptions
 
 from .config import Settings
 from .images import prepare_image
@@ -104,10 +104,13 @@ class Publisher:
                 parse_mode="HTML",
             )
         else:
+            # Keep the source link clickable without letting Telegram attach an
+            # external preview image/card (public media stays generated-only).
             msg = await self.bot.send_message(
                 chat_id=chat_id,
                 text=delivery.html,
                 parse_mode="HTML",
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
         return int(msg.message_id)
 

@@ -180,28 +180,58 @@ def _normalize_handle(channel_handle: Any) -> str:
     return text
 
 
+def _public_link_url(item: Mapping[str, Any]) -> str:
+    url = str(item.get("url") or "").strip()
+    return url if is_http_url(url) else ""
+
+
+def _public_footer(
+    item: Mapping[str, Any],
+    *,
+    channel_handle: str = DEFAULT_CHANNEL_HANDLE,
+) -> tuple[list[str], list[str]]:
+    """Build matching plain and HTML footers for public channel posts.
+
+    The public footer keeps news-source names, photo credits and AI-image
+    labels hidden. It may include one compact, clickable word ("منبع") that
+    opens the original article when the item has a valid http/https URL.
+    """
+    plain: list[str] = []
+    rendered: list[str] = []
+    if item.get("unverified"):
+        plain.append(UNVERIFIED_LABEL)
+        rendered.append(esc(UNVERIFIED_LABEL))
+
+    link_url = _public_link_url(item)
+    handle = _normalize_handle(channel_handle)
+    block_plain: list[str] = []
+    block_html: list[str] = []
+    if link_url:
+        block_plain.append("🔗 منبع")
+        block_html.append(f'🔗 <a href="{esc_attr(link_url)}">منبع</a>')
+    if handle:
+        block_plain.append(f"📡 {handle}")
+        block_html.append(f"📡 {esc(handle)}")
+
+    if block_plain:
+        if plain:
+            plain.append("")
+            rendered.append("")
+        plain.append(CARD_SEPARATOR)
+        rendered.append(esc(CARD_SEPARATOR))
+        plain.extend(block_plain)
+        rendered.extend(block_html)
+    return plain, rendered
+
+
 def footer_plain(
     item: Mapping[str, Any],
     *,
     channel_handle: str = DEFAULT_CHANNEL_HANDLE,
 ) -> list[str]:
-    """Footer for public channel posts.
-
-    Deliberately contains no news-source names, photo credits or AI-image
-    labels: the public template stays clean (optional unverified label,
-    separator, channel handle). Source names stay visible only on the private
-    admin review card.
-    """
-    lines: list[str] = []
-    if item.get("unverified"):
-        lines.append(UNVERIFIED_LABEL)
-    handle = _normalize_handle(channel_handle)
-    if handle:
-        if lines:
-            lines.append("")
-        lines.append(CARD_SEPARATOR)
-        lines.append(f"📡 {handle}")
-    return lines
+    """Plain footer for public channel posts (the HTML form is built alongside)."""
+    plain, _ = _public_footer(item, channel_handle=channel_handle)
+    return plain
 
 
 def _truncate_to_fit(text: str, max_len: int) -> str:
@@ -300,6 +330,7 @@ def _assemble_plain(title: str, body: str, hashtags: str, footers: list[str]) ->
 
 
 def _assemble_html(title: str, body: str, hashtags: str, footers: list[str]) -> str:
+    """Assemble HTML; footer lines are pre-escaped and may contain safe anchors."""
     parts = [f"<b>{esc(title)}</b>"]
     body_html = _body_html(body)
     if body_html:
@@ -307,7 +338,7 @@ def _assemble_html(title: str, body: str, hashtags: str, footers: list[str]) -> 
     if hashtags:
         parts.append(esc(hashtags))
     if footers:
-        parts.append(esc("\n".join(footers)))
+        parts.append("\n".join(footers))
     return "\n\n".join(p for p in parts if p)
 
 
@@ -323,9 +354,10 @@ def format_post(
 
     The public template is rich but clean: bold title with a topic emoji,
     summary paragraph in a blockquote, remaining paragraphs, 1-2 topic
-    hashtags, optional safety labels, a decorated separator and the channel
-    handle. ``sources`` and source names are never rendered in public posts
-    (they remain available on the admin review card).
+    hashtags, optional safety labels, a decorated separator, an optional
+    compact clickable "منبع" link to the original article and the channel
+    handle. News-source names are never rendered in public posts (they remain
+    available on the admin review card).
 
     Rule: with a photo the caption must fit ``photo_caption_limit`` (Telegram 1024).
     If the text is longer, the post is sent without the photo (up to ``text_limit``).
@@ -340,7 +372,7 @@ def format_post(
         and item.get("image_source") == "generated"
     )
 
-    footers = footer_plain(item, channel_handle=channel_handle)
+    footers, footers_html = _public_footer(item, channel_handle=channel_handle)
     plain = _assemble_plain(title, body, hashtags, footers)
     mode = "photo" if (has_photo and len(plain) <= photo_caption_limit) else "text"
 
@@ -355,7 +387,7 @@ def format_post(
             body = _truncate_to_fit(body, len(body) - max(1, len(plain) - text_limit))
             plain = _assemble_plain(title, body, hashtags, footers)
 
-    html_text = _assemble_html(title, body, hashtags, footers)
+    html_text = _assemble_html(title, body, hashtags, footers_html)
     return Delivery(mode=mode, html=html_text, plain=plain, length=len(plain), has_photo=has_photo)
 
 
