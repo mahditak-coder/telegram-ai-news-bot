@@ -98,6 +98,31 @@ def test_public_post_omits_source_credits_for_all_image_modes_but_review_card_ke
     assert "TechCrunch" not in d.html and "The Verge" not in d.html
     assert "📡 @DigiVerc" in d.plain
 
+
+def test_public_post_and_review_card_share_identical_title_body_and_paragraphs():
+    body = (
+        "پاراگراف اول خلاصهٔ اصل خبر است.\n"
+        "ادامهٔ خلاصه در همان پاراگراف.\n\n"
+        "پاراگراف دوم با جزئیات بیشتر دربارهٔ OpenAI و عدد ۲۰.\n\n"
+        "پاراگراف سوم نتیجه و اهمیت خبر را توضیح می‌دهد."
+    )
+    expected = (
+        "پاراگراف اول خلاصهٔ اصل خبر است. ادامهٔ خلاصه در همان پاراگراف.\n\n"
+        "پاراگراف دوم با جزئیات بیشتر دربارهٔ OpenAI و عدد ۲۰.\n\n"
+        "پاراگراف سوم نتیجه و اهمیت خبر را توضیح می‌دهد."
+    )
+    item = make_card_item(body_fa=body, image_bytes=None)
+    d = format_post(item, SOURCES)
+    card = format_card(item, SOURCES)
+
+    assert d.plain == f"{item['title_fa']}\n\n{expected}\n\n┈┈┈┈┈┈┈┈┈┈┈┈┈┈\n📡 @DigiVerc"
+    assert d.plain.startswith(item["title_fa"] + "\n\n" + expected)
+    # Review card has the same title/body text and paragraphing; only admin metadata differs.
+    assert f"<b>{item['title_fa']}</b>\n\n{expected}" in card
+    assert "🏷 منبع: TechCrunch، The Verge" in card
+    assert "TechCrunch" not in d.plain and "🏷 منبع" not in d.plain
+    assert "OpenAI" in d.plain and "OpenAI" in card and "۲۰" in d.plain and "۲۰" in card
+
     item_orig = make_card_item(image_bytes=b"fake-image", image_source="original")
     orig_post = format_post(item_orig, SOURCES)
     assert orig_post.mode == "photo"

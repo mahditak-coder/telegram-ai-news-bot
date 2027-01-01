@@ -1256,6 +1256,13 @@ class Repository:
         )
         return [dict(r) for r in rows]
 
+    def list_open_review_items(self) -> list[dict[str, Any]]:
+        """All open review/editing items in stable id order (used by editorial backfills)."""
+        rows = self.db.query_all(
+            "SELECT * FROM items WHERE status IN ('pending_review', 'editing') ORDER BY id ASC"
+        )
+        return [dict(r) for r in rows]
+
     # ------------------------------------------------------------------
     # stats
     # ------------------------------------------------------------------

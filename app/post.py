@@ -109,9 +109,25 @@ def _truncate_to_fit(text: str, max_len: int) -> str:
     return cut.rstrip() + "…"
 
 
+def normalize_paragraphs_text(text: Any) -> str:
+    """Canonical paragraph form shared by public posts and admin review cards.
+
+    Blank lines delimit paragraphs; soft line wraps inside a paragraph fold into
+    a single space so wrapped model/admin text does not become extra paragraphs.
+    """
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    blocks = re.split(r"\n[ \t]*\n(?:[ \t]*\n)*", raw)
+    parts: list[str] = []
+    for block in blocks:
+        part = " ".join(p.strip() for p in block.split("\n") if p.strip())
+        if part:
+            parts.append(part)
+    return "\n\n".join(parts)
+
+
 def _title_body(item: Mapping[str, Any]) -> tuple[str, str]:
     title = str(item.get("title_fa") or item.get("title") or "").strip()
-    body = str(item.get("body_fa") or "").strip()
+    body = normalize_paragraphs_text(item.get("body_fa") or "")
     return title, body
 
 
