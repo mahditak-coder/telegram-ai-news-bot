@@ -103,7 +103,7 @@ processing:
   score_batches_per_cycle: 3       # max scoring requests per 2-minute cycle
   rewrite_per_cycle: 2             # rewritten items per processing cycle (queue rate limit, not a daily cap)
   stale_after_hours: 12            # older unprocessed items become "stale" / low priority
-  min_score: 4.0                   # below this -> rejected as low_score
+  min_score: 6.0                   # below this -> rejected as low_score
   max_attempts: 4                  # LLM/pipeline attempts before marking failed
 
 dedup:

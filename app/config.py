@@ -304,7 +304,7 @@ class Settings:
     score_batches_per_cycle: int = 3
     rewrite_per_cycle: int = 2
     stale_after_hours: float = 12.0
-    min_score: float = 4.0
+    min_score: float = 6.0
     max_attempts: int = 4
 
     # dedup
@@ -756,7 +756,7 @@ def load_settings(
         score_batches_per_cycle=_safe_int(proc.get("score_batches_per_cycle", 3), 3, 1, 50),
         rewrite_per_cycle=_safe_int(proc.get("rewrite_per_cycle", 2), 2, 1, 50),
         stale_after_hours=_safe_float(proc.get("stale_after_hours", 12), 12.0, 0.1, 720.0),
-        min_score=_safe_float(proc.get("min_score", 4.0), 4.0, 1.0, 10.0),
+        min_score=_safe_float(proc.get("min_score", 6.0), 6.0, 1.0, 10.0),
         max_attempts=_safe_int(proc.get("max_attempts", 4), 4, 1, 20),
         title_similarity_threshold=_safe_float(dedup.get("title_similarity_threshold", 0.82), 0.82, 0.0, 1.0),
         compare_window_hours=_safe_float(dedup.get("compare_window_hours", 72), 72.0, 1.0, 1440.0),

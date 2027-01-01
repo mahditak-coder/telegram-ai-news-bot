@@ -1119,6 +1119,65 @@ class Repository:
                 )
             return True
 
+    def list_low_score_pending_reviews(self, below_score: float) -> list[dict[str, Any]]:
+        """Pending-review items (non-urgent) whose stored score is below threshold."""
+        rows = self.db.query_all(
+            "SELECT * FROM items WHERE status = ? AND urgent = 0 "
+            "AND score IS NOT NULL AND score < ? ORDER BY score ASC, id ASC",
+            (Status.PENDING_REVIEW.value, float(below_score)),
+        )
+        return [dict(r) for r in rows]
+
+    def reject_pending_low_score(
+        self,
+        item_id: int,
+        version: int,
+        *,
+        below_score: float,
+        reason: str = "low_score_cleanup",
+        cooldown_until: int,
+        now: int | None = None,
+    ) -> bool:
+        """Atomically reject a low-score pending card (never touches editing/published).
+
+        Requires the exact version, pending_review status, non-urgent flag and a
+        stored score below ``below_score`` so a concurrent approve/edit/rewrite
+        can never be rejected by the cleanup tool.
+        """
+        now = now or now_ts()
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+            if not row:
+                return False
+            if str(row["status"]) != Status.PENDING_REVIEW.value:
+                return False
+            if int(row["version"]) != int(version):
+                return False
+            if int(row["urgent"] or 0):
+                return False
+            score = row["score"]
+            if score is None or float(score) >= float(below_score):
+                return False
+            cur = conn.execute(
+                "UPDATE items SET status = ?, reject_reason = ?, editing_version = NULL, updated_at = ? "
+                "WHERE id = ? AND version = ? AND status = ? AND urgent = 0 "
+                "AND score IS NOT NULL AND score < ?",
+                (
+                    Status.REJECTED.value, reason, now, item_id, int(version),
+                    Status.PENDING_REVIEW.value, float(below_score),
+                ),
+            )
+            if not cur.rowcount:
+                return False
+            for key in seen_keys(str(row["canonical_url"]), str(row["title_norm"])):
+                conn.execute(
+                    "INSERT INTO seen(key, item_id, reason, expires_at, created_at) VALUES(?, ?, ?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET item_id=excluded.item_id, reason=excluded.reason, "
+                    "expires_at=excluded.expires_at, created_at=excluded.created_at",
+                    (key, item_id, reason, cooldown_until, now),
+                )
+            return True
+
     # ------------------------------------------------------------------
     # publish claims (idempotent publishing)
     # ------------------------------------------------------------------

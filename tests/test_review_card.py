@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from app.post import format_card, format_post
+from app.post import CARD_SEPARATOR, format_card, format_post
 from app.review import review_keyboard
 
 
@@ -36,9 +36,11 @@ def test_review_card_layout_status_title_paragraphs_source_link_score_id():
     card = format_card(make_card_item(urgent=True), SOURCES)
     lines = card.split("\n")
     assert lines[0] == "📝 <b>پیش‌نویس خبر</b>  ·  🔴 فوری"
-    assert "<b>اوپن‌ای‌آی مدل تازه‌ای معرفی کرد</b>" in card
-    assert "پاراگراف اول دربارهٔ مدل تازه است.\n\nپاراگراف دوم دربارهٔ زمان عرضه است." in card
-    assert "┈┈┈┈┈┈┈┈┈┈┈┈┈┈" in card
+    assert "<b>🤖 اوپن‌ای‌آی مدل تازه‌ای معرفی کرد</b>" in card
+    assert "<blockquote>پاراگراف اول دربارهٔ مدل تازه است.</blockquote>" in card
+    assert "\n\nپاراگراف دوم دربارهٔ زمان عرضه است." in card
+    assert CARD_SEPARATOR in card and "✨" in CARD_SEPARATOR
+    assert "#هوش_مصنوعی" in card
     assert "🏷 منبع: TechCrunch، The Verge" in card
     assert '<a href="https://techcrunch.com/news?utm_source=x&amp;a=1">لینک خبر اصلی</a>' in card
     assert "⭐ امتیاز: ۸ از ۱۰" in card
@@ -115,10 +117,21 @@ def test_public_post_and_review_card_share_identical_title_body_and_paragraphs()
     d = format_post(item, SOURCES)
     card = format_card(item, SOURCES)
 
-    assert d.plain == f"{item['title_fa']}\n\n{expected}\n\n┈┈┈┈┈┈┈┈┈┈┈┈┈┈\n📡 @DigiVerc"
-    assert d.plain.startswith(item["title_fa"] + "\n\n" + expected)
+    display_title = f"🤖 {item['title_fa']}"
+    expected_html = (
+        "<blockquote>پاراگراف اول خلاصهٔ اصل خبر است. ادامهٔ خلاصه در همان پاراگراف.</blockquote>\n\n"
+        "پاراگراف دوم با جزئیات بیشتر دربارهٔ OpenAI و عدد ۲۰.\n\n"
+        "پاراگراف سوم نتیجه و اهمیت خبر را توضیح می‌دهد."
+    )
+    assert d.plain == (
+        f"{display_title}\n\n{expected}\n\n#هوش_مصنوعی\n\n{CARD_SEPARATOR}\n📡 @DigiVerc"
+    )
+    assert d.plain.startswith(display_title + "\n\n" + expected)
+    assert f"<b>{display_title}</b>" in d.html and expected_html in d.html
+    assert "<blockquote>" in d.html and "#هوش_مصنوعی" in d.html
     # Review card has the same title/body text and paragraphing; only admin metadata differs.
-    assert f"<b>{item['title_fa']}</b>\n\n{expected}" in card
+    assert f"<b>{display_title}</b>" in card and expected_html in card
+    assert f"\n\n#هوش_مصنوعی\n\n{CARD_SEPARATOR}" in card
     assert "🏷 منبع: TechCrunch، The Verge" in card
     assert "TechCrunch" not in d.plain and "🏷 منبع" not in d.plain
     assert "OpenAI" in d.plain and "OpenAI" in card and "۲۰" in d.plain and "۲۰" in card
@@ -137,3 +150,64 @@ def test_public_post_and_review_card_share_identical_title_body_and_paragraphs()
     # Admin review card intentionally keeps source names for editorial review.
     card = format_card(item, SOURCES)
     assert "🏷 منبع: TechCrunch، The Verge" in card
+
+
+def test_rich_post_adds_topic_emoji_hashtags_and_quotes_summary():
+    body = (
+        "پژوهشگران یک آسیب‌پذیری تازه در کتابخانه‌ای پرکاربرد پیدا کرده‌اند.\n\n"
+        "این آسیب‌پذیری می‌تواند به اجرای کد از راه دور منجر شود و نشت داده را ممکن کند.\n\n"
+        "نسخهٔ اصلاح‌شده منتشر شده و به تیم‌ها توصیه شده سریع به‌روزرسانی کنند."
+    )
+    item = make_card_item(
+        title_fa="آسیب‌پذیری تازه در کتابخانه جاوااسکریپت",
+        body_fa=body,
+        image_bytes=None,
+    )
+    d = format_post(item, SOURCES)
+    card = format_card(item, SOURCES)
+    assert d.plain.startswith("🔐 آسیب‌پذیری تازه در کتابخانه جاوااسکریپت\n\n")
+    assert d.html.startswith("<b>🔐 آسیب‌پذیری تازه در کتابخانه جاوااسکریپت</b>")
+    assert "<blockquote>پژوهشگران یک آسیب‌پذیری تازه در کتابخانه‌ای پرکاربرد پیدا کرده‌اند.</blockquote>" in d.html
+    assert "#امنیت_سایبری" in d.plain
+    assert d.plain.index("#امنیت_سایبری") > d.plain.index("نسخهٔ اصلاح‌شده")
+    assert CARD_SEPARATOR in d.plain
+    # The review card shares the exact same title, quote and hashtags.
+    assert "<b>🔐 آسیب‌پذیری تازه در کتابخانه جاوااسکریپت</b>" in card
+    assert "<blockquote>پژوهشگران یک آسیب‌پذیری تازه در کتابخانه‌ای پرکاربرد پیدا کرده‌اند.</blockquote>" in card
+    assert "#امنیت_سایبری" in card
+    assert "TechCrunch" not in d.plain and "TechCrunch" in card
+
+    # A title that already has an emoji is preserved (never doubled).
+    item_emoji = make_card_item(
+        title_fa="🔐 خبر امنیتی تازه",
+        body_fa="خلاصهٔ خبر امنیتی.\n\nپاراگراف دوم دربارهٔ امنیت است.",
+    )
+    d_emoji = format_post(item_emoji, SOURCES)
+    assert d_emoji.plain.startswith("🔐 خبر امنیتی تازه\n\n")
+    assert "🔐 🔐" not in d_emoji.plain
+
+    # Unknown/generic topics get a neutral fallback emoji and hashtag.
+    item_generic = make_card_item(
+        title_fa="خبر تازه امروز",
+        body_fa="خلاصهٔ یک خبر عمومی.\n\nپاراگراف دوم دربارهٔ جزئیات است.",
+    )
+    d_generic = format_post(item_generic, SOURCES)
+    assert d_generic.plain.startswith("📰 خبر تازه امروز\n\n")
+    assert "#فناوری" in d_generic.plain
+
+
+def test_rich_post_hashtags_are_limited_to_two_topics():
+    item = make_card_item(
+        title_fa="گوشی جدید سامسونگ با هوش مصنوعی و امنیت بهتر",
+        body_fa=(
+            "سامسونگ از گوشی تازه‌ای با قابلیت‌های هوش مصنوعی رونمایی کرد.\n\n"
+            "این گوشی امنیت داده را بهبود می‌دهد و مدل زبانی تازه‌ای دارد."
+        ),
+    )
+    d = format_post(item, SOURCES)
+    tag_lines = [line for line in d.plain.splitlines() if line.startswith("#")]
+    assert len(tag_lines) == 1
+    tags = tag_lines[0].split()
+    assert len(tags) == 2
+    assert all(tag.startswith("#") for tag in tags)
+    assert "#موبایل" in tags and "#هوش_مصنوعی" in tags

@@ -154,14 +154,18 @@ def test_backfill_apply_refreshes_open_reviews_and_updates_only_admin_cards(repo
     for item_id, msg_id in ((pending_id, 201), (editing_id, 202)):
         edit = edited_by_msg[msg_id]
         assert edit["chat_id"] == ADMIN_ID
-        assert NEW_BODY in edit["text"] and "🏷 منبع: TechCrunch" in edit["text"]
+        paragraphs = NEW_BODY.split("\n\n")
+        assert f"<blockquote>{paragraphs[0]}</blockquote>" in edit["text"]
+        assert all(p in edit["text"] for p in paragraphs)
+        assert "🏷 منبع: TechCrunch" in edit["text"]
         callbacks = [
             b.callback_data for row in edit["reply_markup"].inline_keyboard for b in row
         ]
         assert f"rv:approve:{item_id}:2" in callbacks
         assert f"rv:rewrite:{item_id}:2" in callbacks
     assert len(bot.sends) == 1
-    assert "پیش‌نویس خبر" in bot.sends[0]["text"] and NEW_BODY in bot.sends[0]["text"]
+    assert "پیش‌نویس خبر" in bot.sends[0]["text"]
+    assert all(p in bot.sends[0]["text"] for p in NEW_BODY.split("\n\n"))
     assert repo.get_item(missing_card_id)["review_message_id"] == 9001
 
     # Published item is completely untouched.

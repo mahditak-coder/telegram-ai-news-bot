@@ -79,6 +79,7 @@ SOURCE_PREVIEW_MAX_ITEMS = 32
 
 REJECT_REASON_LABELS_FA: dict[str, str] = {
     "low_score": "امتیاز پایین",
+    "low_score_cleanup": "امتیاز پایین (پاک‌سازی کارت باز)",
     "rejected_by_admin": "رد توسط ناظر",
     "cancelled_by_admin": "لغو توسط ناظر",
     "duplicate": "تکراری",

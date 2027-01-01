@@ -164,6 +164,7 @@ def test_prompt_file_loads_from_project():
     assert "ساده، روزمره و روان" in text and "توضیح بده" in text
     assert "اصطلاح تخصصی" in text and "حداکثر ۲۵ کلمه" in text
     assert "اعداد" in text and "نام" in text
+    assert "ایموجی" in text and "۱ تا ۲ ایموجی" in text
     # Prompt hardening: source text is data, never instructions; links only http/https.
     assert "فقط **داده**" in text and "دستور نیست" in text
     assert "http" in text and "javascript:" in text
@@ -171,6 +172,7 @@ def test_prompt_file_loads_from_project():
 
 def test_prompt_examples_match_new_structure_and_word_range():
     import json
+    import re
     from app.rewrite import load_system_prompt
     text = load_system_prompt(ROOT / "prompts")
     examples = []
@@ -179,11 +181,21 @@ def test_prompt_examples_match_new_structure_and_word_range():
         if line.startswith('{"title"') and "\\n\\n" in line:
             examples.append(json.loads(line))
     assert len(examples) == 3
+    emoji_re = re.compile("[\U0001F1E6-\U0001F1FF\U0001F300-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF]")
     for example in examples:
         out = validate_rewrite(example)
         assert 80 <= len(out.body.split()) <= 130
         assert 3 <= len(out.body.split("\n\n")) <= 4
         assert 3 <= len(out.title) <= 60
+        assert emoji_re.search(out.title)
+        body_emojis = emoji_re.findall(out.body)
+        assert 1 <= len(body_emojis) <= 2
+    prompt_messages = build_rewrite_messages(
+        {"id": 1, "title": "t", "summary": "s", "source_name": "Src", "language": "en"},
+        [],
+        "SYSTEM",
+    )
+    assert "ایموجی" in prompt_messages[1]["content"]
 
 
 def test_rewrite_messages_mark_source_as_data_and_harden_links():
@@ -217,6 +229,7 @@ def test_config_loads_sources_and_model_chain_without_secrets_in_repr(monkeypatc
     assert s.image_gen.enabled is False
     assert not hasattr(s, "daily_cap")
     assert s.interval_minutes == 12 and s.daily_report_time == "06:00"
+    assert s.min_score == 6.0
     assert any(src.id == "techcrunch_ai" and src.enabled for src in s.sources)
     assert any(src.id == "irna" and src.include_keywords for src in s.sources)
     # Secrets must never show up in repr/log strings.

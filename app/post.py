@@ -13,9 +13,123 @@ from .timeutil import format_local
 
 AI_IMAGE_LABEL = "🤖 تصویر ساخته‌شده با هوش مصنوعی"
 UNVERIFIED_LABEL = "⚠️ تأییدنشده"
-CARD_SEPARATOR = "┈┈┈┈┈┈┈┈┈┈┈┈┈┈"
+CARD_SEPARATOR = "┈┈┈┈┈┈ ✨ ┈┈┈┈┈┈"
+DEFAULT_TOPIC_EMOJI = "📰"
+DEFAULT_HASHTAG = "#فناوری"
+REMOVED_LOW_SCORE_HEADER = "🗑 حذف‌شده به‌خاطر امتیاز پایین"
 
 _FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+_EMOJI_RE = re.compile(
+    "[\U0001F1E6-\U0001F1FF\U0001F300-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF]"
+)
+
+
+@dataclass(frozen=True)
+class _TopicRule:
+    key: str
+    emoji: str
+    hashtag: str
+    pattern: re.Pattern[str]
+
+
+# Order matters for ties: security first (so a breach story that also mentions
+# AI is tagged as security), then other concrete topics, then AI and Iran.
+_TOPIC_RULES: tuple[_TopicRule, ...] = (
+    _TopicRule(
+        "security", "🔐", "#امنیت_سایبری",
+        re.compile(
+            r"امنیت|آسیب[\u200c ]?پذیر|نشت|هک|حمله|بدافزار|فیشینگ|رمزنگاری|رمز عبور|"
+            r"(?<![a-z0-9])(?:security|vulnerab\w*|breach\w*|leak\w*|hack\w*|malware|"
+            r"ransomware|phishing|cyber\w*|cve)(?![a-z0-9])",
+            re.IGNORECASE,
+        ),
+    ),
+    _TopicRule(
+        "robotics", "🦾", "#رباتیک",
+        re.compile(
+            r"ربات|هیومانوئید|"
+            r"(?<![a-z0-9])(?:robot\w*|humanoid\w*|optimus)(?![a-z0-9])",
+            re.IGNORECASE,
+        ),
+    ),
+    _TopicRule(
+        "mobile", "📱", "#موبایل",
+        re.compile(
+            r"موبایل|گوشی|اندروید|آیفون|آی[\u200c ]?او[\u200c ]?اس|گلکسی|سامسونگ|"
+            r"(?<![a-z0-9])(?:iphone|android|galaxy|samsung|pixel|ios)(?![a-z0-9])",
+            re.IGNORECASE,
+        ),
+    ),
+    _TopicRule(
+        "hardware", "⚙️", "#سخت‌افزار",
+        re.compile(
+            r"سخت[\u200c ]?افزار|تراشه|پردازنده|کارت گرافیک|لپ[\u200c ]?تاپ|رایانه|"
+            r"(?<![a-z0-9])(?:chip\w*|gpu\w*|cpu\w*|nvidia|amd|intel|laptop\w*|"
+            r"semiconductor\w*|hardware)(?![a-z0-9])",
+            re.IGNORECASE,
+        ),
+    ),
+    _TopicRule(
+        "open_source", "🧩", "#متن‌باز",
+        re.compile(
+            r"متن[\u200c ]?باز|لایسنس|"
+            r"(?<![a-z0-9])(?:open[\s-]?source|github|gitlab|deer-flow)(?![a-z0-9])",
+            re.IGNORECASE,
+        ),
+    ),
+    _TopicRule(
+        "research", "🔬", "#پژوهش",
+        re.compile(
+            r"پژوهش|تحقیق|مطالعه|دانشگاه|دانشمند|آزمایشگاه|"
+            r"(?<![a-z0-9])(?:research\w*|study|studies|scientist\w*|university|paper\w*|"
+            r"arxiv|benchmark\w*)(?![a-z0-9])",
+            re.IGNORECASE,
+        ),
+    ),
+    _TopicRule(
+        "business", "📈", "#کسب‌وکار",
+        re.compile(
+            r"استارتاپ|سرمایه[\u200c ]?گذاری|خرید|ادغام|بازار|درآمد|سود|میلیون|میلیارد|"
+            r"(?<![a-z0-9])(?:startup\w*|funding|acquisition\w*|revenue|ipo|valuation|"
+            r"billion|million)(?![a-z0-9])",
+            re.IGNORECASE,
+        ),
+    ),
+    _TopicRule(
+        "gaming", "🎮", "#بازی",
+        re.compile(
+            r"بازی|گیم|پلی[\u200c ]?استیشن|ایکس[\u200c ]?باکس|"
+            r"(?<![a-z0-9])(?:gaming|playstation|xbox|nintendo|steam|game\w*)(?![a-z0-9])",
+            re.IGNORECASE,
+        ),
+    ),
+    _TopicRule(
+        "video", "🎬", "#ویدیو",
+        re.compile(
+            r"ویدیو|فیلم|دوربین|سینمایی|تصویربرداری|"
+            r"(?<![a-z0-9])(?:video\w*|camera\w*|cinema\w*|film\w*)(?![a-z0-9])",
+            re.IGNORECASE,
+        ),
+    ),
+    _TopicRule(
+        "ai", "🤖", "#هوش_مصنوعی",
+        re.compile(
+            r"هوش مصنوعی|مدل|ایجنت|عامل هوشمند|یادگیری ماشین|شبکه عصبی|"
+            r"چت[\u200c ]?بات|اوپن[\u200c ]?ای[\u200c ]?آی|"
+            r"(?<![a-z0-9])(?:ai|artificial intelligence|llm|gpt\w*|chatgpt|openai|"
+            r"anthropic|claude|gemini|copilot|agent\w*|machine learning|ollama)(?![a-z0-9])",
+            re.IGNORECASE,
+        ),
+    ),
+    _TopicRule(
+        "iran", "🇮🇷", "#ایران",
+        re.compile(
+            r"ایران|ایرانی|تهران|"
+            r"(?<![a-z0-9])(?:iran\w*|tehran)(?![a-z0-9])",
+            re.IGNORECASE,
+        ),
+    ),
+)
 
 
 @dataclass
@@ -125,25 +239,69 @@ def normalize_paragraphs_text(text: Any) -> str:
     return "\n\n".join(parts)
 
 
+def _matched_topics(
+    item: Mapping[str, Any], title: str, body: str
+) -> list[_TopicRule]:
+    scored: list[tuple[int, int, _TopicRule]] = []
+    for index, rule in enumerate(_TOPIC_RULES):
+        score = (
+            sum(1 for _ in rule.pattern.finditer(title)) * 3
+            + sum(1 for _ in rule.pattern.finditer(body))
+        )
+        if rule.key == "iran" and str(item.get("category") or "").lower() == "iran":
+            score += 1
+        if score > 0:
+            scored.append((score, -index, rule))
+    scored.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    return [rule for _, _, rule in scored[:2]]
+
+
+def _hashtag_line(item: Mapping[str, Any], title: str, body: str) -> str:
+    topics = _matched_topics(item, title, body)
+    if not topics:
+        return DEFAULT_HASHTAG
+    return " ".join(topic.hashtag for topic in topics)
+
+
 def _title_body(item: Mapping[str, Any]) -> tuple[str, str]:
-    title = str(item.get("title_fa") or item.get("title") or "").strip()
+    raw_title = str(item.get("title_fa") or item.get("title") or "").strip()
     body = normalize_paragraphs_text(item.get("body_fa") or "")
+    title = raw_title
+    if raw_title and not _EMOJI_RE.search(raw_title):
+        topics = _matched_topics(item, raw_title, body)
+        emoji = topics[0].emoji if topics else DEFAULT_TOPIC_EMOJI
+        title = f"{emoji} {raw_title}"
     return title, body
 
 
-def _assemble_plain(title: str, body: str, footers: list[str]) -> str:
+def _body_html(body: str) -> str:
+    """Render body paragraphs as Telegram HTML; first paragraph is a summary quote."""
+    paragraphs = [p for p in normalize_paragraphs_text(body).split("\n\n") if p.strip()]
+    if not paragraphs:
+        return ""
+    rendered = [f"<blockquote>{esc(paragraphs[0])}</blockquote>"]
+    rendered.extend(esc(p) for p in paragraphs[1:])
+    return "\n\n".join(rendered)
+
+
+def _assemble_plain(title: str, body: str, hashtags: str, footers: list[str]) -> str:
     parts = [title]
     if body:
         parts.append(body)
+    if hashtags:
+        parts.append(hashtags)
     if footers:
         parts.append("\n".join(footers))
     return "\n\n".join(p for p in parts if p)
 
 
-def _assemble_html(title: str, body: str, footers: list[str]) -> str:
+def _assemble_html(title: str, body: str, hashtags: str, footers: list[str]) -> str:
     parts = [f"<b>{esc(title)}</b>"]
-    if body:
-        parts.append(esc(body))
+    body_html = _body_html(body)
+    if body_html:
+        parts.append(body_html)
+    if hashtags:
+        parts.append(esc(hashtags))
     if footers:
         parts.append(esc("\n".join(footers)))
     return "\n\n".join(p for p in parts if p)
@@ -159,39 +317,37 @@ def format_post(
 ) -> Delivery:
     """Return the public channel post ready to send.
 
-    The public template is minimal: bold title, body, optional safety labels,
-    a separator and the channel handle. ``sources`` and source names are never
-    rendered in public posts (they remain available on the admin review card).
+    The public template is rich but clean: bold title with a topic emoji,
+    summary paragraph in a blockquote, remaining paragraphs, 1-2 topic
+    hashtags, optional safety labels, a decorated separator and the channel
+    handle. ``sources`` and source names are never rendered in public posts
+    (they remain available on the admin review card).
 
     Rule: with a photo the caption must fit ``photo_caption_limit`` (Telegram 1024).
     If the text is longer, the post is sent without the photo (up to ``text_limit``).
     """
     del sources  # accepted for call-site compatibility; never rendered publicly
     title, body = _title_body(item)
+    hashtags = _hashtag_line(item, title, body)
     has_photo = bool(item.get("image_bytes"))
 
     footers = footer_plain(item, channel_handle=channel_handle)
-    plain = _assemble_plain(title, body, footers)
+    plain = _assemble_plain(title, body, hashtags, footers)
     mode = "photo" if (has_photo and len(plain) <= photo_caption_limit) else "text"
 
     if len(plain) > text_limit:
         # Shrink the body so the full post fits the text limit.
         foot_text = "\n\n" + "\n".join(footers) if footers else ""
-        reserve = len(title) + len(foot_text) + 6  # separators + ellipsis
+        tags_text = "\n\n" + hashtags if hashtags else ""
+        reserve = len(title) + len(tags_text) + len(foot_text) + 6  # separators + ellipsis
         body = _truncate_to_fit(body, max(0, text_limit - reserve))
-        plain = _assemble_plain(title, body, footers)
+        plain = _assemble_plain(title, body, hashtags, footers)
         while len(plain) > text_limit and len(body) > 0:
             body = _truncate_to_fit(body, len(body) - max(1, len(plain) - text_limit))
-            plain = _assemble_plain(title, body, footers)
+            plain = _assemble_plain(title, body, hashtags, footers)
 
-    html_text = _assemble_html(title, body, footers)
+    html_text = _assemble_html(title, body, hashtags, footers)
     return Delivery(mode=mode, html=html_text, plain=plain, length=len(plain), has_photo=has_photo)
-
-
-def _paragraphs_html(body: str) -> str:
-    """Escape body text and put a blank line between paragraphs."""
-    raw_parts = [p.strip() for p in re.split(r"\n+", body or "") if p.strip()]
-    return "\n\n".join(esc(p) for p in raw_parts)
 
 
 def _score_text(score: Any) -> str:
@@ -220,6 +376,7 @@ def format_card(
     sources = list(sources)
     names = _source_names(item, sources)
     title_raw, body_raw = _title_body(item)
+    hashtags = _hashtag_line(item, title_raw, body_raw)
 
     plain_header = extra_header.strip() if extra_header else "📝 پیش‌نویس خبر"
     header_html = esc(plain_header) if extra_header else "📝 <b>پیش‌نویس خبر</b>"
@@ -251,9 +408,11 @@ def format_card(
         title_html = f"<b>{esc(title_text)}</b>" if title_text else ""
         if title_html:
             parts.append(title_html)
-        body_html = _paragraphs_html(body_text)
+        body_html = _body_html(body_text)
         if body_html:
             parts.append(body_html)
+        if hashtags:
+            parts.append(esc(hashtags))
         footer_lines = [CARD_SEPARATOR, source_line]
         if time_line:
             footer_lines.append(time_line)

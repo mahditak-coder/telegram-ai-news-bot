@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from app.post import format_card, format_post
+from app.post import CARD_SEPARATOR, format_card, format_post
 
 
 def make_item(**over):
@@ -36,9 +36,11 @@ def test_short_post_with_photo_fits_caption_limit():
     assert d.has_photo is True
     assert d.length == len(d.plain) <= 1024
     assert "<b>" in d.html and "</b>" in d.html
-    # Minimal public template: bold title, body, separator, channel handle.
-    assert d.plain.startswith("اوپن‌ای‌آی مدل تازه‌ای معرفی کرد\n\n")
-    assert "┈┈┈┈┈┈┈┈┈┈┈┈┈┈" in d.plain
+    # Rich public template: emoji title, summary quote, hashtags, separator, handle.
+    assert d.plain.startswith("🤖 اوپن‌ای‌آی مدل تازه‌ای معرفی کرد\n\n")
+    assert "<blockquote>" in d.html and "</blockquote>" in d.html
+    assert "#هوش_مصنوعی" in d.plain
+    assert CARD_SEPARATOR in d.plain and "✨" in CARD_SEPARATOR
     assert d.plain.endswith("📡 @DigiVerc")
     # No news-source names or legacy source/photo-credit lines in public posts.
     assert "TechCrunch" not in d.plain and "The Verge" not in d.plain
